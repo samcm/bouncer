@@ -1,10 +1,14 @@
 use crate::config::ModelConfig;
+use crate::secrets::Secrets;
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
+
+const MAX_MODEL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,11 +24,44 @@ pub struct Classification {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SolverDraft {
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatMessage {
+    System(String),
+    User(String),
+    Assistant {
+        content: Option<String>,
+        tool_calls: Vec<ToolCall>,
+    },
+    Tool {
+        call_id: String,
+        content: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssistantTurn {
+    pub content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolverAnswer {
     pub answer: String,
     pub quotes: Vec<String>,
-    pub sources: Vec<String>,
 }
 
 #[async_trait]
@@ -36,34 +73,39 @@ pub trait ModelClient: Send + Sync {
         user_payload: &str,
     ) -> anyhow::Result<Classification>;
 
-    async fn solve(
+    /// One solver turn: the model may request tool calls or reply in prose.
+    async fn chat(
         &self,
         model_name: &str,
-        system_prompt: &str,
-        question: &str,
-    ) -> anyhow::Result<SolverDraft>;
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> anyhow::Result<AssistantTurn>;
+
+    /// The solver's final structured answer, produced without tools.
+    async fn answer(
+        &self,
+        model_name: &str,
+        messages: &[ChatMessage],
+    ) -> anyhow::Result<SolverAnswer>;
 }
 
 pub struct OpenAiModelClient {
     http: reqwest::Client,
     models: BTreeMap<String, ModelConfig>,
+    secrets: Arc<Secrets>,
 }
 
 impl OpenAiModelClient {
-    pub fn new(models: BTreeMap<String, ModelConfig>) -> anyhow::Result<Self> {
-        let tls = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
-        )
-        .with_safe_default_protocol_versions()
-        .context("failed to select TLS versions")?
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
-
-        let _ = tls;
-        let http = reqwest::Client::builder()
-            .build()
-            .context("failed to build HTTP client")?;
-        Ok(Self { http, models })
+    pub fn new(
+        models: BTreeMap<String, ModelConfig>,
+        secrets: Arc<Secrets>,
+    ) -> anyhow::Result<Self> {
+        let longest = models.values().map(|m| m.timeout_secs).max().unwrap_or(1);
+        Ok(Self {
+            http: crate::http::client(Duration::from_secs(longest))?,
+            models,
+            secrets,
+        })
     }
 
     fn model(&self, name: &str) -> anyhow::Result<&ModelConfig> {
@@ -72,62 +114,92 @@ impl OpenAiModelClient {
             .with_context(|| format!("unknown model '{name}'"))
     }
 
-    async fn chat_json(
-        &self,
-        cfg: &ModelConfig,
-        system_prompt: &str,
-        user_payload: &str,
-        schema_name: &str,
-        schema: Value,
-    ) -> anyhow::Result<Value> {
+    async fn complete(&self, cfg: &ModelConfig, mut body: Value) -> anyhow::Result<RawMessage> {
+        body["model"] = json!(cfg.model);
+        body["max_tokens"] = json!(cfg.max_tokens);
         let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-        let body = json!({
-            "model": cfg.model,
-            "max_tokens": cfg.max_tokens,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_payload }
-            ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": schema_name,
-                    "strict": true,
-                    "schema": schema
-                }
-            }
-        });
-
         let mut req = self
             .http
             .post(&url)
             .timeout(Duration::from_secs(cfg.timeout_secs))
             .json(&body);
-
-        if let Some(env_name) = &cfg.api_key_env {
-            let key = std::env::var(env_name)
-                .with_context(|| format!("missing model api key env '{env_name}'"))?;
-            req = req.bearer_auth(key);
+        if let Some(key) = &cfg.api_key {
+            req = req.bearer_auth(self.secrets.resolve(key).await?.as_str());
         }
 
         let resp = req.send().await.context("model request failed")?;
         if !resp.status().is_success() {
             bail!("model returned HTTP {}", resp.status());
         }
-
-        let parsed: ChatCompletionResponse = resp
-            .json()
+        let parsed: ChatCompletionResponse = crate::http::read_json(resp, MAX_MODEL_RESPONSE_BYTES)
             .await
             .context("failed to decode model response")?;
-        let content = parsed
+        parsed
             .choices
             .into_iter()
             .next()
-            .and_then(|c| c.message.content)
-            .context("model returned empty choice content")?;
+            .map(|c| c.message)
+            .context("model returned no choices")
+    }
 
+    async fn chat_json(
+        &self,
+        cfg: &ModelConfig,
+        messages: Value,
+        schema_name: &str,
+        schema: Value,
+    ) -> anyhow::Result<Value> {
+        let message = self
+            .complete(
+                cfg,
+                json!({
+                    "messages": messages,
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": { "name": schema_name, "strict": true, "schema": schema }
+                    }
+                }),
+            )
+            .await?;
+        let content = message
+            .content
+            .context("model returned empty choice content")?;
         serde_json::from_str(&content).context("model content is not valid JSON")
     }
+}
+
+fn wire_messages(messages: &[ChatMessage]) -> Value {
+    Value::Array(
+        messages
+            .iter()
+            .map(|m| match m {
+                ChatMessage::System(content) => json!({ "role": "system", "content": content }),
+                ChatMessage::User(content) => json!({ "role": "user", "content": content }),
+                ChatMessage::Assistant {
+                    content,
+                    tool_calls,
+                } => {
+                    let mut msg = json!({ "role": "assistant", "content": content });
+                    if !tool_calls.is_empty() {
+                        msg["tool_calls"] = tool_calls
+                            .iter()
+                            .map(|c| {
+                                json!({
+                                    "id": c.id,
+                                    "type": "function",
+                                    "function": { "name": c.name, "arguments": c.arguments }
+                                })
+                            })
+                            .collect();
+                    }
+                    msg
+                }
+                ChatMessage::Tool { call_id, content } => {
+                    json!({ "role": "tool", "tool_call_id": call_id, "content": content })
+                }
+            })
+            .collect(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -137,12 +209,26 @@ struct ChatCompletionResponse {
 
 #[derive(Deserialize)]
 struct ChatChoice {
-    message: ChatMessage,
+    message: RawMessage,
 }
 
 #[derive(Deserialize)]
-struct ChatMessage {
+struct RawMessage {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<RawToolCall>>,
+}
+
+#[derive(Deserialize)]
+struct RawToolCall {
+    id: String,
+    function: RawFunction,
+}
+
+#[derive(Deserialize)]
+struct RawFunction {
+    name: String,
+    arguments: String,
 }
 
 #[derive(Deserialize)]
@@ -178,25 +264,65 @@ impl ModelClient for OpenAiModelClient {
                 "reason": { "type": "string" }
             }
         });
-
+        let messages = wire_messages(&[
+            ChatMessage::System(system_prompt.to_string()),
+            ChatMessage::User(user_payload.to_string()),
+        ]);
         let value = self
-            .chat_json(cfg, system_prompt, user_payload, "bouncer_verdict", schema)
+            .chat_json(cfg, messages, "bouncer_verdict", schema)
             .await?;
         let raw: RawClassification =
             serde_json::from_value(value).context("classifier output violated strict schema")?;
-
         Ok(Classification {
             verdict: raw.verdict,
             reason: raw.reason,
         })
     }
 
-    async fn solve(
+    async fn chat(
         &self,
         model_name: &str,
-        system_prompt: &str,
-        question: &str,
-    ) -> anyhow::Result<SolverDraft> {
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> anyhow::Result<AssistantTurn> {
+        let cfg = self.model(model_name)?;
+        let mut body = json!({ "messages": wire_messages(messages) });
+        if !tools.is_empty() {
+            body["tools"] = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters
+                        }
+                    })
+                })
+                .collect();
+        }
+        let message = self.complete(cfg, body).await?;
+        Ok(AssistantTurn {
+            content: message.content,
+            tool_calls: message
+                .tool_calls
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| ToolCall {
+                    id: c.id,
+                    name: c.function.name,
+                    arguments: c.function.arguments,
+                })
+                .collect(),
+        })
+    }
+
+    async fn answer(
+        &self,
+        model_name: &str,
+        messages: &[ChatMessage],
+    ) -> anyhow::Result<SolverAnswer> {
         let cfg = self.model(model_name)?;
         let schema = json!({
             "type": "object",
@@ -207,17 +333,14 @@ impl ModelClient for OpenAiModelClient {
                 "quotes": { "type": "array", "items": { "type": "string" } }
             }
         });
-
         let value = self
-            .chat_json(cfg, system_prompt, question, "bouncer_answer", schema)
+            .chat_json(cfg, wire_messages(messages), "bouncer_answer", schema)
             .await?;
         let raw: RawSolverResponse =
             serde_json::from_value(value).context("solver output violated strict schema")?;
-
-        Ok(SolverDraft {
+        Ok(SolverAnswer {
             answer: raw.answer,
             quotes: raw.quotes,
-            sources: Vec::new(),
         })
     }
 }

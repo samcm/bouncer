@@ -13,9 +13,12 @@ bouncer-guard.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+chacha20poly1305.workspace = true
 clap.workspace = true
 hex.workspace = true
+rand.workspace = true
 reqwest.workspace = true
+rmcp.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -27,7 +30,9 @@ time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

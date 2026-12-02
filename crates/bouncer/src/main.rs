@@ -1,13 +1,17 @@
-use anyhow::Context;
+use anyhow::{Context, bail};
+use bouncer::approvals::{self, DecideError};
 use bouncer::config::Config;
 use bouncer::model::OpenAiModelClient;
-use bouncer::server::{AppState, router};
-use bouncer::store::Store;
+use bouncer::server::{AppState, build_secrets, router};
+use bouncer::store::{Decision, Store};
+use bouncer::vault::Vault;
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(
@@ -22,6 +26,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the HTTP API, the MCP facade, and the approvals worker.
     Serve {
         #[arg(long, env = "BOUNCER_CONFIG")]
         config: PathBuf,
@@ -30,6 +35,90 @@ enum Command {
         #[arg(long, env = "BOUNCER_CONFIG")]
         config: PathBuf,
     },
+    /// Manage encrypted connector credentials.
+    Vault {
+        #[command(subcommand)]
+        command: VaultCommand,
+    },
+    /// Authorize an MCP connector that uses OAuth.
+    Connector {
+        #[command(subcommand)]
+        command: ConnectorCommand,
+    },
+    /// Review and decide held requests and quota requests.
+    Approvals {
+        #[command(subcommand)]
+        command: ApprovalsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum VaultCommand {
+    /// Print a new random vault key.
+    Keygen,
+    /// Store a secret read from stdin.
+    Set {
+        #[arg(long, env = "BOUNCER_CONFIG")]
+        config: PathBuf,
+        name: String,
+    },
+    List {
+        #[arg(long, env = "BOUNCER_CONFIG")]
+        config: PathBuf,
+    },
+    Delete {
+        #[arg(long, env = "BOUNCER_CONFIG")]
+        config: PathBuf,
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConnectorCommand {
+    Login {
+        #[arg(long, env = "BOUNCER_CONFIG")]
+        config: PathBuf,
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApprovalsCommand {
+    List {
+        #[arg(long, env = "BOUNCER_CONFIG")]
+        config: PathBuf,
+    },
+    /// Show the held question and answer for one approval.
+    Show {
+        #[arg(long, env = "BOUNCER_CONFIG")]
+        config: PathBuf,
+        id: String,
+    },
+    Approve {
+        #[arg(long, env = "BOUNCER_CONFIG")]
+        config: PathBuf,
+        id: String,
+        /// Which configured quota grant to give, for quota approvals.
+        #[arg(long)]
+        grant: Option<usize>,
+    },
+    Deny {
+        #[arg(long, env = "BOUNCER_CONFIG")]
+        config: PathBuf,
+        id: String,
+    },
+}
+
+fn open(config: &Path) -> anyhow::Result<(Config, Arc<Store>)> {
+    let cfg = Config::load(config)?;
+    let store = Arc::new(Store::open(&cfg.database)?);
+    Ok((cfg, store))
+}
+
+fn open_vault(config: &Path) -> anyhow::Result<Vault> {
+    let (cfg, store) = open(config)?;
+    let vault = cfg.vault.as_ref().context("no vault is configured")?;
+    Vault::from_config(store, vault)
 }
 
 #[tokio::main]
@@ -38,34 +127,125 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        .with_writer(std::io::stderr)
         .json()
         .init();
+    bouncer::http::install_crypto_provider();
 
-    let cli = Cli::parse();
-
-    match cli.command {
+    match Cli::parse().command {
         Command::ValidateConfig { config } => {
-            let _ = Config::load(&config)?;
+            Config::load(&config)?;
             println!("ok");
-            Ok(())
         }
-        Command::Serve { config } => {
-            let cfg = Config::load(&config)?;
-            let listen = cfg.listen;
-            let store = Store::open(&cfg.database)?;
-            let model = Arc::new(OpenAiModelClient::new(cfg.models.clone())?);
-            let state = Arc::new(AppState {
-                config: cfg,
-                store,
-                model,
-            });
-            let listener = TcpListener::bind(listen)
-                .await
-                .with_context(|| format!("failed to bind {listen}"))?;
-            tracing::info!(%listen, "bouncer listening");
-            axum::serve(listener, router(state))
-                .await
-                .context("server exited with error")
+        Command::Serve { config } => serve(config).await?,
+        Command::Vault { command } => vault(command)?,
+        Command::Connector {
+            command: ConnectorCommand::Login { config, name },
+        } => {
+            let (cfg, store) = open(&config)?;
+            let connector = cfg
+                .connector(&name)
+                .with_context(|| format!("unknown connector '{name}'"))?;
+            let secrets = build_secrets(&cfg, &store)?;
+            let vault = secrets.vault().context("no vault is configured")?.clone();
+            bouncer::connectors::mcp::login(connector, &secrets, vault, |url| async move {
+                eprintln!("Open this URL, approve access, then paste the full URL you were redirected to:\n\n{url}\n");
+                let mut line = String::new();
+                std::io::stdin().lock().read_line(&mut line)?;
+                Ok(line)
+            })
+            .await?;
+            println!("authorized {name}");
+        }
+        Command::Approvals { command } => approvals_cli(command)?,
+    }
+    Ok(())
+}
+
+async fn serve(config: PathBuf) -> anyhow::Result<()> {
+    let (cfg, store) = open(&config)?;
+    let listen = cfg.listen;
+    let secrets = build_secrets(&cfg, &store)?;
+    let model = Arc::new(OpenAiModelClient::new(cfg.models.clone(), secrets.clone())?);
+    let state = Arc::new(AppState::new(cfg, store, secrets, model)?);
+    tokio::spawn(approvals::run_worker(state.clone()));
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("failed to bind {listen}"))?;
+    tracing::info!(%listen, "bouncer listening");
+    axum::serve(listener, router(state))
+        .await
+        .context("server exited with error")
+}
+
+fn vault(command: VaultCommand) -> anyhow::Result<()> {
+    match command {
+        VaultCommand::Keygen => println!("{}", Vault::generate_key()),
+        VaultCommand::Set { config, name } => {
+            let vault = open_vault(&config)?;
+            let mut value = Zeroizing::new(String::new());
+            std::io::stdin().read_to_string(&mut value)?;
+            let trimmed = value.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                bail!("no secret on stdin");
+            }
+            vault.put(&name, trimmed.as_bytes())?;
+            println!("stored {name}");
+        }
+        VaultCommand::List { config } => {
+            for name in open_vault(&config)?.names()? {
+                println!("{name}");
+            }
+        }
+        VaultCommand::Delete { config, name } => {
+            if !open_vault(&config)?.delete(&name)? {
+                bail!("no secret named '{name}'");
+            }
+            println!("deleted {name}");
         }
     }
+    Ok(())
+}
+
+fn approvals_cli(command: ApprovalsCommand) -> anyhow::Result<()> {
+    let (config, id, decision) = match command {
+        ApprovalsCommand::List { config } => {
+            let (_, store) = open(&config)?;
+            let mut out = std::io::stdout().lock();
+            for a in store.pending_approvals()? {
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}",
+                    a.id,
+                    a.kind.as_str(),
+                    a.client,
+                    a.reason
+                )?;
+            }
+            return Ok(());
+        }
+        ApprovalsCommand::Show { config, id } => {
+            let (cfg, store) = open(&config)?;
+            let approval = store
+                .get_approval(&id)?
+                .with_context(|| format!("no approval '{id}'"))?;
+            let ticket = approvals::ticket(&cfg, &store, &approval)?;
+            println!("{}", serde_json::to_string_pretty(&ticket)?);
+            return Ok(());
+        }
+        ApprovalsCommand::Approve { config, id, grant } => {
+            (config, id, Decision::Approve { grant })
+        }
+        ApprovalsCommand::Deny { config, id } => (config, id, Decision::Deny),
+    };
+    let (cfg, store) = open(&config)?;
+    match approvals::decide(&cfg, &store, &id, decision)? {
+        Ok(()) => println!("recorded; the server applies it on its next approvals pass"),
+        Err(DecideError::NotFound) => bail!("no approval '{id}'"),
+        Err(DecideError::AlreadySettled) => bail!("approval '{id}' is already settled"),
+        Err(DecideError::InvalidGrant) => {
+            bail!("quota approvals need --grant <index>; other approvals take none")
+        }
+    }
+    Ok(())
 }

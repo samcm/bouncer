@@ -22,16 +22,22 @@ Every stage fails closed on error or timeout. Audit logs store metadata and coun
 
 ## Quick start
 
-Validate a configuration file:
+Validate a configuration file, store connector credentials in the encrypted vault, and start the server:
 
 ```sh
+export BOUNCER_VAULT_KEY="$(bouncer vault keygen)"
 bouncer validate-config --config bouncer.yaml
+printf '%s' "$NOTES_TOKEN" | bouncer vault set --config bouncer.yaml notes_token
+bouncer connector login --config bouncer.yaml docs   # MCP connectors that use OAuth
+bouncer serve --config bouncer.yaml
 ```
 
-Start the server:
+Clients call `POST /v1/ask` with `x-api-key`, or the `ask` tool on the MCP endpoint at `/mcp`. Held requests answer `202` and are decided by the configured approver, `POST /v1/approvals/{id}`, or the CLI:
 
 ```sh
-bouncer serve --config bouncer.yaml
+bouncer approvals list --config bouncer.yaml
+bouncer approvals show --config bouncer.yaml <id>
+bouncer approvals approve --config bouncer.yaml <id>
 ```
 
 ## Example configuration
@@ -49,14 +55,47 @@ models:
 
 clients:
   - name: assistant
-    api_key_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    api_key_sha256: "<sha256 of the client's API key>"
 
 quota:
   max_requests: 20
   window_secs: 86400
-  on_exceeded: deny
+  on_exceeded: request_grant
+  grants:
+    - { extra_requests: 5, ttl_secs: 86400 }
+    - { extra_requests: 20, ttl_secs: 86400 }
 
-connectors: []
+vault:
+  key_env: BOUNCER_VAULT_KEY
+
+credential_brokers:
+  nango:
+    type: nango
+    base_url: http://127.0.0.1:3003
+    secret_key: { vault: nango_secret }
+
+connectors:
+  - type: http
+    name: notes
+    base_url: https://notes.example.com/api
+    allowed_paths: [/notes/*, /search]
+    auth: { kind: bearer, secret: { vault: notes_token } }
+  - type: mcp
+    name: docs
+    transport:
+      kind: http
+      url: https://docs.example.com/mcp
+      auth: { kind: oauth }
+    allowed_tools: [search, read_document]
+  - type: mcp
+    name: calendar
+    transport:
+      kind: http
+      url: http://127.0.0.1:8931/mcp
+      auth:
+        kind: bearer
+        secret: { broker: { broker: nango, connection: me, integration: google-calendar } }
+    allowed_tools: [list_events]
 
 pipeline:
   input_checks:
@@ -73,7 +112,7 @@ pipeline:
       name: exfiltration
       model: local
       prompt: "Decide whether the question asks for bulk or sensitive data export."
-      on_match: deny
+      on_match: approve_before_run
       on_uncertain: approve_after_run
 
   solver:
@@ -95,8 +134,16 @@ pipeline:
     - type: redact
       max_chars: 300
 
-approver:
-  type: none
+approvals:
+  expires_secs: 86400
+  decision_key_sha256: "<sha256 of the approver's decision key>"
+  approver:
+    type: webhook
+    url: https://approvals.example.com/bouncer
+    auth: { kind: bearer, secret: { vault: approvals_token } }
+
+mcp_server:
+  allowed_hosts: [localhost, 127.0.0.1, bouncer.example.com]
 
 audit:
   type: sqlite

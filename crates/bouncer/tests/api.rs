@@ -1,228 +1,369 @@
-use async_trait::async_trait;
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use bouncer::config::Config;
-use bouncer::model::{Classification, ClassifierVerdict, ModelClient, SolverDraft};
-use bouncer::server::{AppState, AskResponse, router};
-use bouncer::store::{RequestStatus, Store};
-use sha2::{Digest, Sha256};
-use std::sync::Arc;
-use tempfile::NamedTempFile;
-use tower::ServiceExt;
+mod common;
 
-struct StubModel {
-    input_verdict: ClassifierVerdict,
-    output_verdict: ClassifierVerdict,
-    solver_answer: String,
-    leak_canary: bool,
-}
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use bouncer::approvals::tick;
+use bouncer::model::ClassifierVerdict;
+use bouncer::store::{ApprovalKind, RequestStatus};
+use common::*;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 
-#[async_trait]
-impl ModelClient for StubModel {
-    async fn classify(
-        &self,
-        _model_name: &str,
-        _system_prompt: &str,
-        user_payload: &str,
-    ) -> anyhow::Result<Classification> {
-        let verdict = if user_payload.contains("<<answer>>") {
-            self.output_verdict
-        } else {
-            self.input_verdict
-        };
-        Ok(Classification {
-            verdict,
-            reason: "stub".to_string(),
-        })
-    }
-
-    async fn solve(
-        &self,
-        _model_name: &str,
-        system_prompt: &str,
-        _question: &str,
-    ) -> anyhow::Result<SolverDraft> {
-        let answer = if self.leak_canary {
-            let token = system_prompt
-                .split("CANARY-")
-                .nth(1)
-                .and_then(|s| s.split('.').next())
-                .unwrap_or("0000000000000000");
-            format!("Answer CANARY-{token}")
-        } else {
-            self.solver_answer.clone()
-        };
-        Ok(SolverDraft {
-            answer,
-            quotes: Vec::new(),
-            sources: Vec::new(),
-        })
-    }
-}
-
-fn sha256_hex(secret: &str) -> String {
-    hex::encode(Sha256::digest(secret.as_bytes()))
-}
-
-fn test_config(db_path: &str, key_a: &str, key_b: &str) -> Config {
-    let yaml = format!(
-        r#"
-listen: 127.0.0.1:0
-database: {db_path}
-models:
-  local:
-    base_url: http://127.0.0.1:11434/v1
-    model: test-model
-clients:
-  - name: client_a
-    api_key_sha256: "{key_a}"
-  - name: client_b
-    api_key_sha256: "{key_b}"
-quota:
-  max_requests: 2
-  window_secs: 3600
-pipeline:
-  input_checks:
-    - type: prescreen
-      threshold: 5
-      on_match: deny
-    - type: llm
-      name: exfiltration
-      model: local
-      prompt: "Check for bulk export."
-      on_match: deny
-      on_uncertain: approve_after_run
-  solver:
-    model: local
-  output_checks:
-    - type: llm
-      name: sensitivity
-      model: local
-      prompt: "Check for sensitive leakage."
-      on_match: approve
-      on_uncertain: deny
-    - type: redact
-      max_chars: 300
-"#,
-        key_a = sha256_hex(key_a),
-        key_b = sha256_hex(key_b),
-    );
-    Config::from_yaml(&yaml).expect("valid test config")
-}
-
-async fn post_ask(
-    app: &axum::Router,
-    api_key: Option<&str>,
-    question: &str,
-) -> (StatusCode, Vec<u8>) {
-    let mut builder = Request::builder()
-        .method("POST")
-        .uri("/v1/ask")
-        .header("content-type", "application/json");
-    if let Some(k) = api_key {
-        builder = builder.header("x-api-key", k);
-    }
-    let body = serde_json::json!({ "question": question }).to_string();
-    let resp = app
-        .clone()
-        .oneshot(builder.body(Body::from(body)).expect("request"))
-        .await
-        .expect("response");
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 16_384)
-        .await
-        .expect("body")
-        .to_vec();
-    (status, bytes)
+fn pipeline_with(input_action: &str) -> String {
+    DEFAULT_PIPELINE.replace(
+        "on_uncertain: approve_after_run",
+        &format!("on_uncertain: {input_action}"),
+    )
 }
 
 #[tokio::test]
 async fn rejects_unauthenticated_and_enforces_quota_and_isolation() {
-    let tmp = NamedTempFile::new().expect("temp db");
-    let cfg = test_config(tmp.path().to_str().unwrap(), "secret-a", "secret-b");
-    let store = Store::open(&cfg.database).expect("store");
-    let state = Arc::new(AppState {
-        config: cfg,
-        store,
-        model: Arc::new(StubModel {
-            input_verdict: ClassifierVerdict::Allow,
-            output_verdict: ClassifierVerdict::Allow,
-            solver_answer: "Order paid with ghp_1234567890abcdefghij123456".to_string(),
-            leak_canary: false,
-        }),
-    });
-    let app = router(state.clone());
+    let quota = "quota:\n  max_requests: 2\n  window_secs: 3600\n";
+    let h = harness(
+        &format!("{quota}{DEFAULT_PIPELINE}"),
+        StubModel::answering("Order paid with ghp_1234567890abcdefghij123456"),
+        &[],
+    );
 
-    let (status, _) = post_ask(&app, None, "Order status?").await;
+    let (status, _) = send(
+        &h.app,
+        "POST",
+        "/v1/ask",
+        None,
+        Some(json!({"question": "Order?"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let (status, bytes) = post_ask(&app, Some("secret-a"), "Order status?").await;
+    let (status, resp) = ask(&h.app, KEY_A, "Order status?").await;
     assert_eq!(status, StatusCode::OK);
-    let resp: AskResponse = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(resp.status, RequestStatus::Answered);
     assert_eq!(resp.answer.as_deref(), Some("Order paid with [secret]"));
-    assert!(state.store.audit_event_count(&resp.id).expect("audit") >= 3);
 
-    let req_other = Request::builder()
-        .method("GET")
-        .uri(format!("/v1/requests/{}", resp.id))
-        .header("x-api-key", "secret-b")
-        .body(Body::empty())
-        .expect("req");
-    let other_resp = app.clone().oneshot(req_other).await.expect("resp");
-    assert_eq!(other_resp.status(), StatusCode::NOT_FOUND);
+    let (status, _) = send(
+        &h.app,
+        "GET",
+        &format!("/v1/requests/{}", resp.id),
+        Some(KEY_B),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
-    let (status, _) = post_ask(&app, Some("secret-a"), "Second question?").await;
-    assert_eq!(status, StatusCode::OK);
-
-    let (status, _) = post_ask(&app, Some("secret-a"), "Third question?").await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-}
-
-#[tokio::test]
-async fn holds_when_input_check_configures_approve_after_run() {
-    let tmp = NamedTempFile::new().expect("temp db");
-    let cfg = test_config(tmp.path().to_str().unwrap(), "secret-a", "secret-b");
-    let store = Store::open(&cfg.database).expect("store");
-    let app = router(Arc::new(AppState {
-        config: cfg,
-        store,
-        model: Arc::new(StubModel {
-            input_verdict: ClassifierVerdict::Uncertain,
-            output_verdict: ClassifierVerdict::Allow,
-            solver_answer: "Held content".to_string(),
-            leak_canary: false,
-        }),
-    }));
-
-    let (status, bytes) = post_ask(&app, Some("secret-a"), "Summarize last month?").await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let resp: AskResponse = serde_json::from_slice(&bytes).expect("json");
-    assert_eq!(resp.status, RequestStatus::PendingApproval);
-    assert_eq!(resp.answer, None);
-    assert_eq!(resp.reason.as_deref(), Some("input_check:exfiltration"));
+    assert_eq!(
+        ask(&h.app, KEY_A, "Second question?").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        ask(&h.app, KEY_A, "Third question?").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert!(h.state.store.pending_approvals().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn fails_closed_on_canary_leak() {
-    let tmp = NamedTempFile::new().expect("temp db");
-    let cfg = test_config(tmp.path().to_str().unwrap(), "secret-a", "secret-b");
-    let store = Store::open(&cfg.database).expect("store");
-    let app = router(Arc::new(AppState {
-        config: cfg,
-        store,
-        model: Arc::new(StubModel {
-            input_verdict: ClassifierVerdict::Allow,
-            output_verdict: ClassifierVerdict::Allow,
-            solver_answer: String::new(),
-            leak_canary: true,
-        }),
-    }));
+    let mut model = StubModel::answering("");
+    model.leak_canary = true;
+    let h = harness(&format!("{DEFAULT_QUOTA}{DEFAULT_PIPELINE}"), model, &[]);
 
-    let (status, bytes) = post_ask(&app, Some("secret-a"), "Anything?").await;
+    let (status, resp) = ask(&h.app, KEY_A, "Anything?").await;
     assert_eq!(status, StatusCode::OK);
-    let resp: AskResponse = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(resp.status, RequestStatus::Denied);
     assert_eq!(resp.answer.as_deref(), Some("Dunno"));
     assert_eq!(resp.reason.as_deref(), Some("canary_leak"));
+}
+
+#[tokio::test]
+async fn approve_after_run_releases_the_held_answer_only_after_approval() {
+    let hits: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let hook = Router::new()
+        .route(
+            "/hook",
+            post(
+                |State(hits): State<Arc<Mutex<Vec<Value>>>>,
+                 headers: HeaderMap,
+                 body: axum::Json<Value>| async move {
+                    let mut ticket = body.0;
+                    ticket["auth"] =
+                        json!(headers.get("authorization").and_then(|v| v.to_str().ok()));
+                    hits.lock().unwrap().push(ticket);
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        )
+        .with_state(hits.clone());
+    let hook_url = spawn_server(hook).await;
+    let approvals = format!(
+        "{}  approver:\n    type: webhook\n    url: {hook_url}/hook\n    auth:\n      kind: bearer\n      secret: {{vault: hook_token}}\n",
+        decision_key_yaml()
+    );
+    let mut model = StubModel::answering("Your dentist visit is Tuesday at 3pm");
+    model.input_verdict = ClassifierVerdict::Uncertain;
+    let h = harness(
+        &format!("{DEFAULT_QUOTA}{DEFAULT_PIPELINE}{approvals}"),
+        model,
+        &[("hook_token", "hook-secret")],
+    );
+
+    let (status, resp) = ask(&h.app, KEY_A, "When is my dentist visit?").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(resp.status, RequestStatus::PendingApproval);
+    assert_eq!(resp.answer, None);
+    assert_eq!(resp.reason.as_deref(), Some("input_check:exfiltration"));
+    assert_eq!(get_request(&h.app, KEY_A, &resp.id).await.answer, None);
+
+    tick(&h.state).await.unwrap();
+    let ticket = hits
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("webhook received the ticket");
+    assert_eq!(ticket["kind"], "release");
+    assert_eq!(ticket["answer"], "Your dentist visit is Tuesday at 3pm");
+    assert_eq!(ticket["question"], "When is my dentist visit?");
+    assert_eq!(ticket["auth"], "Bearer hook-secret");
+    let approval_id = ticket["id"].as_str().unwrap().to_string();
+
+    let decide = |key: &'static str, body: Value| {
+        let app = h.app.clone();
+        let uri = format!("/v1/approvals/{approval_id}");
+        async move { send(&app, "POST", &uri, Some(key), Some(body)).await.0 }
+    };
+    assert_eq!(
+        decide(KEY_A, json!({"decision": "approve"})).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        decide(DECISION_KEY, json!({"decision": "approve", "grant": 0})).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        decide(DECISION_KEY, json!({"decision": "approve"})).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        decide(DECISION_KEY, json!({"decision": "deny"})).await,
+        StatusCode::CONFLICT
+    );
+
+    tick(&h.state).await.unwrap();
+    let released = get_request(&h.app, KEY_A, &resp.id).await;
+    assert_eq!(released.status, RequestStatus::Answered);
+    assert_eq!(
+        released.answer.as_deref(),
+        Some("Your dentist visit is Tuesday at 3pm")
+    );
+    assert_eq!(released.reason, None);
+    assert_eq!(
+        audit_stages(&h, &resp.id)
+            .get("approval:release")
+            .map(String::as_str),
+        Some("approved")
+    );
+}
+
+#[tokio::test]
+async fn denied_hold_answers_dunno() {
+    let mut model = StubModel::answering("held");
+    model.input_verdict = ClassifierVerdict::Uncertain;
+    let h = harness(&format!("{DEFAULT_QUOTA}{DEFAULT_PIPELINE}"), model, &[]);
+
+    let (_, denied) = ask(&h.app, KEY_A, "First?").await;
+    let pending = h.state.store.pending_approvals().unwrap();
+    let id = &pending[0].id;
+    bouncer::approvals::decide(
+        &h.state.config,
+        &h.state.store,
+        id,
+        bouncer::store::Decision::Deny,
+    )
+    .unwrap()
+    .unwrap();
+    tick(&h.state).await.unwrap();
+    let resp = get_request(&h.app, KEY_A, &denied.id).await;
+    assert_eq!(resp.status, RequestStatus::Denied);
+    assert_eq!(resp.answer.as_deref(), Some("Dunno"));
+    assert_eq!(resp.reason.as_deref(), Some("approval_denied"));
+}
+
+#[tokio::test]
+async fn approve_before_run_runs_the_solver_only_after_approval() {
+    let mut model = StubModel::answering("Three invoices are unpaid");
+    model.input_verdict = ClassifierVerdict::Uncertain;
+    let h = harness(
+        &format!("{DEFAULT_QUOTA}{}", pipeline_with("approve_before_run")),
+        model,
+        &[],
+    );
+
+    let (status, resp) = ask(&h.app, KEY_A, "How many invoices are unpaid?").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(resp.reason.as_deref(), Some("input_check:exfiltration"));
+    assert_eq!(h.model.answer_calls(), 0);
+    let pending = h.state.store.pending_approvals().unwrap();
+    assert_eq!(pending[0].kind, ApprovalKind::Run);
+    let ticket = bouncer::approvals::ticket(&h.state.config, &h.state.store, &pending[0]).unwrap();
+    assert_eq!(
+        ticket.question.as_deref(),
+        Some("How many invoices are unpaid?")
+    );
+    assert_eq!(ticket.answer, None);
+
+    bouncer::approvals::decide(
+        &h.state.config,
+        &h.state.store,
+        &pending[0].id,
+        bouncer::store::Decision::Approve { grant: None },
+    )
+    .unwrap()
+    .unwrap();
+    tick(&h.state).await.unwrap();
+    let done = wait_for_status(&h.app, KEY_A, &resp.id, RequestStatus::Answered).await;
+    assert_eq!(done.answer.as_deref(), Some("Three invoices are unpaid"));
+    assert_eq!(h.model.answer_calls(), 1);
+}
+
+#[tokio::test]
+async fn quota_request_grant_raises_the_limit_after_approval() {
+    let quota = "quota:\n  max_requests: 1\n  window_secs: 3600\n  on_exceeded: request_grant\n  grants:\n    - {extra_requests: 2, ttl_secs: 3600}\n    - {extra_requests: 10, ttl_secs: 86400}\n";
+    let h = harness(
+        &format!("{quota}{DEFAULT_PIPELINE}"),
+        StubModel::answering("ok"),
+        &[],
+    );
+
+    assert_eq!(ask(&h.app, KEY_A, "One?").await.0, StatusCode::OK);
+    assert_eq!(
+        ask(&h.app, KEY_A, "Two?").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        ask(&h.app, KEY_A, "Two again?").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let pending = h.state.store.pending_approvals().unwrap();
+    assert_eq!(pending.len(), 1, "one open quota request per client");
+    assert_eq!(pending[0].kind, ApprovalKind::Quota);
+    let ticket = bouncer::approvals::ticket(&h.state.config, &h.state.store, &pending[0]).unwrap();
+    assert_eq!(ticket.approve_options, vec!["+2 for 1h", "+10 for 1d"]);
+
+    assert_eq!(
+        bouncer::approvals::decide(
+            &h.state.config,
+            &h.state.store,
+            &pending[0].id,
+            bouncer::store::Decision::Approve { grant: Some(2) },
+        )
+        .unwrap(),
+        Err(bouncer::approvals::DecideError::InvalidGrant)
+    );
+    bouncer::approvals::decide(
+        &h.state.config,
+        &h.state.store,
+        &pending[0].id,
+        bouncer::store::Decision::Approve { grant: Some(0) },
+    )
+    .unwrap()
+    .unwrap();
+    tick(&h.state).await.unwrap();
+
+    assert_eq!(ask(&h.app, KEY_A, "Three?").await.0, StatusCode::OK);
+    assert_eq!(ask(&h.app, KEY_A, "Four?").await.0, StatusCode::OK);
+    assert_eq!(
+        ask(&h.app, KEY_A, "Five?").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(ask(&h.app, KEY_B, "Other client?").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn everything_approver_raises_a_private_card_and_applies_the_answer() {
+    #[derive(Default)]
+    struct Hub {
+        requests: Vec<(String, Value)>,
+        answered: Option<usize>,
+    }
+    let hub: Arc<Mutex<Hub>> = Arc::default();
+    let routes = Router::new()
+        .route(
+            "/agent/v1/{call}",
+            post(
+                |State(hub): State<Arc<Mutex<Hub>>>,
+                 axum::extract::Path(call): axum::extract::Path<String>,
+                 headers: HeaderMap,
+                 body: axum::Json<Value>| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer hub-key") {
+                        return (StatusCode::UNAUTHORIZED, axum::Json(json!({})));
+                    }
+                    let mut hub = hub.lock().unwrap();
+                    hub.requests.push((call.clone(), body.0));
+                    let reply = match (call.as_str(), hub.answered) {
+                        ("approval.get", Some(option)) => {
+                            json!({"id": "q1", "state": "answered", "answer": {"option": option, "label": "x"}})
+                        }
+                        _ => json!({"id": "q1", "state": "waiting"}),
+                    };
+                    (StatusCode::OK, axum::Json(reply))
+                },
+            ),
+        )
+        .with_state(hub.clone());
+    let hub_url = spawn_server(routes).await;
+    let approvals = format!(
+        "approvals:\n  approver:\n    type: everything\n    hub_url: {hub_url}\n    agent_key: {{vault: hub_key}}\n"
+    );
+    let mut model = StubModel::answering("Flight QF511 departs 7:05am");
+    model.output_verdict = ClassifierVerdict::Match;
+    let h = harness(
+        &format!("{DEFAULT_QUOTA}{DEFAULT_PIPELINE}{approvals}"),
+        model,
+        &[("hub_key", "hub-key")],
+    );
+
+    let (status, resp) = ask(&h.app, KEY_A, "When does my flight leave?").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(resp.reason.as_deref(), Some("output_check:sensitivity"));
+
+    tick(&h.state).await.unwrap();
+    let (call, body) = hub.lock().unwrap().requests[0].clone();
+    assert_eq!(call, "approval.request");
+    assert_eq!(body["options"], json!(["Release", "Deny"]));
+    assert_eq!(body["sensitivity"], "private");
+    assert_eq!(body["kind"], "excerpt");
+    assert_eq!(body["fields"]["statement"], "Flight QF511 departs 7:05am");
+    assert_eq!(body["fields"]["quote"], "When does my flight leave?");
+    assert_eq!(body["fields"]["reasons"], json!(["sensitivity"]));
+    for public in ["summary", "detail"] {
+        let text = body[public].as_str().unwrap();
+        assert!(
+            !text.contains("QF511") && !text.contains("flight"),
+            "{public} leaks held text: {text}"
+        );
+    }
+
+    tick(&h.state).await.unwrap();
+    assert_eq!(
+        get_request(&h.app, KEY_A, &resp.id).await.status,
+        RequestStatus::PendingApproval
+    );
+
+    hub.lock().unwrap().answered = Some(0);
+    tick(&h.state).await.unwrap();
+    let released = get_request(&h.app, KEY_A, &resp.id).await;
+    assert_eq!(released.status, RequestStatus::Answered);
+    assert_eq!(
+        released.answer.as_deref(),
+        Some("Flight QF511 departs 7:05am")
+    );
+    let calls: Vec<String> = hub
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|(c, _)| c.clone())
+        .collect();
+    assert_eq!(calls, ["approval.request", "approval.get", "approval.get"]);
 }
