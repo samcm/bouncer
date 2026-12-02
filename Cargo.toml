@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/bouncer",
+    "crates/bouncer-guard",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/samcm/bouncer"
+rust-version = "1.90"
+publish = false
+
+[workspace.dependencies]
+bouncer-guard = { path = "crates/bouncer-guard" }
+
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+rand = "0.10"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
+sha2 = "0.11"
+subtle = "2"
+tempfile = "3"
+time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v7", "serde"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

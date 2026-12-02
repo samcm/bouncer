@@ -1,0 +1,81 @@
+name: build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  ZIG_VERSION: 0.17.0
+  CARGO_ZIGBUILD_VERSION: 0.24.0
+
+jobs:
+  musl:
+    name: musl (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-zigbuild@${{ env.CARGO_ZIGBUILD_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo zigbuild --locked --release -p bouncer --target ${{ matrix.target }} $PR_PROFILE
+        env:
+          PR_PROFILE: ${{ github.event_name == 'pull_request' && '--config profile.release.package.bouncer.codegen-units=16 --config profile.release.package.bouncer-guard.codegen-units=16' || '' }}
+      - name: Check binary is static and runs
+        run: |
+          if [ "${{ matrix.target }}" = aarch64-unknown-linux-musl ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static
+            run=qemu-aarch64-static
+          fi
+          bin=target/${{ matrix.target }}/release/bouncer
+          file "$bin"
+          file "$bin" | grep -Eq 'statically linked|static-pie linked'
+          $run "$bin" --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bouncer-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/bouncer
+          if-no-files-found: error
+          retention-days: 14
+
+  darwin:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --locked --release -p bouncer $PR_PROFILE
+        env:
+          PR_PROFILE: ${{ github.event_name == 'pull_request' && '--config profile.release.package.bouncer.codegen-units=16 --config profile.release.package.bouncer-guard.codegen-units=16' || '' }}
+      - run: target/release/bouncer --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bouncer-aarch64-apple-darwin
+          path: target/release/bouncer
+          if-no-files-found: error
+          retention-days: 14
