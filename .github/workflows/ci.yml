@@ -130,9 +130,9 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
-          tool: actionlint@1.7.12,zizmor@1.33.1
+          tool: actionlint@1.7.12
       - run: actionlint
-      - run: zizmor --offline --min-severity medium .github/workflows
+      - run: pipx run zizmor==1.33.1 --offline --min-severity medium .github/workflows
 
   macos:
     runs-on: macos-15
