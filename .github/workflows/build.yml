@@ -37,9 +37,9 @@ jobs:
         with:
           key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo zigbuild --locked --release -p bouncer --target ${{ matrix.target }} $PR_PROFILE
+      - run: cargo zigbuild --locked --release -p bouncer --target ${{ matrix.target }}
         env:
-          PR_PROFILE: ${{ github.event_name == 'pull_request' && '--config profile.release.package.bouncer.codegen-units=16 --config profile.release.package.bouncer-guard.codegen-units=16' || '' }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
       - name: Check binary is static and runs
         run: |
           if [ "${{ matrix.target }}" = aarch64-unknown-linux-musl ]; then
@@ -69,9 +69,9 @@ jobs:
         with:
           key: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --locked --release -p bouncer $PR_PROFILE
+      - run: cargo build --locked --release -p bouncer
         env:
-          PR_PROFILE: ${{ github.event_name == 'pull_request' && '--config profile.release.package.bouncer.codegen-units=16 --config profile.release.package.bouncer-guard.codegen-units=16' || '' }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
       - run: target/release/bouncer --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
