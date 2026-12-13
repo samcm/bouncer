@@ -25,17 +25,25 @@ Zoom out before designing or fixing anything. Treat the immediate ask, bug, test
 - Audit records carry metadata, counts, and enum codes only—never questions, answers, or source bodies.
 - Deterministic code redaction always runs before answer truncation.
 
-## Code comments
+## Code
 
-Write no code comments except:
+- Delete what nothing uses. No abstraction with one caller, no configurability nobody asked for, no defensive code for states that cannot happen.
+- A rule that matters goes in code: a type, a test or a lint that fails. Prose is the last resort.
+- Tests check behaviour people rely on, through the public interface. When a feature goes, its tests go with it.
+
+## Comments
+
+Write no comments except:
 
 - Legal or license headers.
-- Non-obvious behaviour forced by an external dependency, platform, vendor or protocol we cannot change.
-- Lint pragmas only when the rule is faulty, pedantic or style-only.
-- Doc comments defining a public API contract.
-- Issue or RFC links explaining a constraint the code cannot express.
+- Non-obvious behaviour forced by an external dependency, platform, vendor or protocol we cannot change. A surprise in our own code is fixed in the code instead, by renaming, extracting, adding a type or restructuring until it is obvious.
+- Pragmas and tool directives. Keep a lint suppression only when its rule is faulty, pedantic or style-only; otherwise fix the code.
+- Doc comments that define a public API contract.
+- Issue or RFC links that explain a constraint the code cannot express.
+
+When unsure, delete it. Never narrate what code does, record history, name tasks, threads or people, leave TODOs or commented-out code. A long justification for a workaround means the code needs fixing.
 
 ## Verification
 
 - Test the external contract: the HTTP/MCP API, config validation, and `bouncer-guard` rules end to end.
-- Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and `cargo deny --locked check`.
+- `scripts/check` runs the CI checks; `scripts/check <job>` runs one, named like its CI job. Orb setup registers a pre-commit hook for the fast ones; in another checkout, run the two `hook.bouncer-lint` lines from `.agents/setup`.

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+bin="$HOME/.cargo/bin"
+
+step() { printf '== %s (%ss)\n' "$1" "$SECONDS"; }
+
+step rustup
+if [ ! -x "$bin/rustup" ]; then
+  curl --proto '=https' --tlsv1.2 -sSf --compressed https://sh.rustup.rs |
+    sh -s -- -y --profile minimal --default-toolchain none
+fi
+export PATH="$bin:$PATH"
+rustup toolchain install stable --profile minimal --component clippy,rustfmt
+rustup default stable
+rustup toolchain install "$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" --profile minimal
+
+case "$(uname -m)" in
+  x86_64) arch=x86_64 go_arch=amd64 ;;
+  aarch64 | arm64) arch=aarch64 go_arch=arm64 ;;
+  *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+
+install_tool() {
+  local name=$1 version=$2 url=$3 sha256=$4
+  if [ -x "$bin/$name" ] && "$bin/$name" --version 2>/dev/null | grep -qF "${version#v}"; then
+    return
+  fi
+  step "$name $version"
+  local tmp
+  tmp=$(mktemp -d)
+  curl -fsSL --compressed -o "$tmp/archive.tar.gz" "$url"
+  echo "$sha256  $tmp/archive.tar.gz" | sha256sum -c --quiet
+  tar -xzf "$tmp/archive.tar.gz" -C "$tmp"
+  install -m 0755 "$(find "$tmp" -type f -name "$name" | head -n1)" "$bin/$name"
+  rm -rf "$tmp"
+}
+
+declare -A sums=(
+  [cargo-deny-x86_64]=9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+  [cargo-deny-aarch64]=995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d
+  [cargo-machete-x86_64]=785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5
+  [cargo-machete-aarch64]=32271da65eee1b52af60aad7ed34c0466d05b58988fbaeadda510bcef5765282
+  [typos-x86_64]=e9f7ad767336661a22b4977e929bdb8fef3d3d1ddb630e0cace651058e762681
+  [typos-aarch64]=836dc050ba38f728ec8ed35ecb6d47d2959a8a6a9f22003c2dac0e08e605f7e6
+  [actionlint-x86_64]=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+  [actionlint-aarch64]=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
+)
+
+install_tool cargo-deny 0.20.2 \
+  "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-$arch-unknown-linux-musl.tar.gz" \
+  "${sums[cargo-deny-$arch]}"
+install_tool cargo-machete v0.10.1 \
+  "https://github.com/bnjbvr/cargo-machete/releases/download/v0.10.1/cargo-machete-v0.10.1-$arch-unknown-linux-musl.tar.gz" \
+  "${sums[cargo-machete-$arch]}"
+install_tool typos v1.53.0 \
+  "https://github.com/crate-ci/typos/releases/download/v1.53.0/typos-v1.53.0-$arch-unknown-linux-musl.tar.gz" \
+  "${sums[typos-$arch]}"
+install_tool actionlint 1.7.12 \
+  "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_$go_arch.tar.gz" \
+  "${sums[actionlint-$arch]}"
+
+step zizmor
+uvx zizmor==1.33.1 --version
+
+step "fetch crates"
+cargo fetch --locked
+
+git config --local hook.bouncer-lint.event pre-commit
+git config --local hook.bouncer-lint.command 'scripts/check fmt clippy typos'
+step done

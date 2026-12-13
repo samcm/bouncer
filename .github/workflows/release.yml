@@ -8,11 +8,11 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    uses: ./.github/workflows/build.yml
+  ci:
+    uses: ./.github/workflows/ci.yml
 
   publish:
-    needs: [build]
+    needs: [ci]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -44,7 +44,7 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
 
   image:
-    needs: [build, publish]
+    needs: [publish]
     uses: ./.github/workflows/image.yml
     permissions:
       contents: read
