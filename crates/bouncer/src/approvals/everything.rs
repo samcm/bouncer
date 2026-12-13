@@ -138,8 +138,6 @@ fn check_choices(choices: &[Choice]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The private disclosure for a held release. Every text goes out verbatim; anything over
-/// a limit fails rather than being clipped.
 fn disclosure_body(ticket: &Ticket) -> anyhow::Result<Value> {
     let (Some(question), Some(answer)) = (&ticket.question, &ticket.answer) else {
         bail!("a disclosure needs its question and answer");
@@ -182,8 +180,6 @@ fn disclosure_body(ticket: &Ticket) -> anyhow::Result<Value> {
     Ok(json!({ "expires": expires(ticket)?, "disclosure": disclosure }))
 }
 
-/// The generic form for lookup and quota approvals. A lookup's question rides only in the
-/// private excerpt card, and there is no form without it.
 fn generic_body(ticket: &Ticket) -> anyhow::Result<Value> {
     let (summary, detail) = match ticket.kind {
         ApprovalKind::Run => ("Agent question waiting", "is waiting to ask a question"),

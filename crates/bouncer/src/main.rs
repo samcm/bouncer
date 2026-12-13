@@ -1,6 +1,6 @@
 use anyhow::{Context, bail};
 use bouncer::approvals::{self, DecideError};
-use bouncer::config::Config;
+use bouncer::config::{Config, PipelineConfig};
 use bouncer::model::OpenAiModelClient;
 use bouncer::server::{AppState, build_secrets, router};
 use bouncer::store::{ApprovalKind, Store};
@@ -135,7 +135,7 @@ async fn main() -> anyhow::Result<()> {
 
     match Cli::parse().command {
         Command::ValidateConfig { config } => {
-            Config::load(&config)?;
+            PipelineConfig::from_config(&Config::load(&config)?)?;
             println!("ok");
         }
         Command::Serve { config } => serve(config).await?,

@@ -272,10 +272,10 @@ impl Permissions {
     }
 
     /// JSON schema for a [`Claim`]: one alternative per declared source, with its field names.
-    /// The reader names the record it looked up and the fields its answer states; it never
+    /// The reader names the record to look up and the fields its answer states; it never
     /// supplies values.
     pub fn claim_schema(&self) -> Value {
-        let alternatives: Vec<Value> = self
+        let mut alternatives: Vec<Value> = self
             .sources
             .iter()
             .map(|(name, source)| {
@@ -283,18 +283,14 @@ impl Permissions {
                 json!({
                     "type": "object",
                     "properties": {
-                        "source": { "const": name },
+                        "source": { "type": "string", "enum": [name] },
                         "record": {
                             "type": "string",
-                            "description": format!(
-                                "The {} id exactly as used in a lookup of {}",
-                                source.cfg.record_label(),
-                                source.cfg.record
-                            )
+                            "description": format!("The {} ID from the question or a search result", source.cfg.record_label())
                         },
                         "fields": {
                             "type": "array",
-                            "items": { "enum": fields },
+                            "items": { "type": "string", "enum": fields },
                             "minItems": 1,
                             "uniqueItems": true
                         }
@@ -304,7 +300,11 @@ impl Permissions {
                 })
             })
             .collect();
-        json!({ "oneOf": alternatives })
+        if alternatives.len() == 1 {
+            alternatives.remove(0)
+        } else {
+            json!({ "type": "object", "oneOf": alternatives })
+        }
     }
 
     /// Reads the claimed record from its declared source and renders the disclosure from the
@@ -477,12 +477,14 @@ impl Permissions {
     /// Creates a grant from the offer the owner explicitly selected. The approval must be
     /// approved at `revision` with `offer_id` as its selected choice, and the offer must have
     /// been made for that approval at or before `revision`. The rule is re-validated, and the
-    /// source must still read the same way it did when the offer was made.
+    /// source must still read the same way it did when the offer was made. The grant becomes
+    /// usable only after `record` succeeds. `record` must not re-enter the request store.
     pub fn confirm(
         &self,
         approval_id: &str,
         revision: i64,
         offer_id: &str,
+        record: impl FnOnce(&Rule) -> anyhow::Result<()>,
     ) -> anyhow::Result<Result<Grant, ConfirmError>> {
         let now = now_unix();
         let mut conn = self.store.conn();
@@ -524,6 +526,7 @@ impl Permissions {
             ended_at: None,
         };
         grants::insert_grant(&tx, &grant, offer_id, &fingerprint)?;
+        record(&grant.rule)?;
         tx.commit()?;
         Ok(Ok(grant))
     }

@@ -50,7 +50,7 @@ impl AppState {
     ) -> anyhow::Result<Self> {
         let connectors = Connectors::from_config(&config, secrets.clone())?;
         let approver = approvals::approver_from_config(&config, secrets.clone())?;
-        let pipeline = PipelineConfig::from_config(&config);
+        let pipeline = PipelineConfig::from_config(&config)?;
         let policy = Arc::new(Policy::from_config(&config)?);
         let permissions = Arc::new(Permissions::new(
             &config,

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use bouncer::config::{ItemPrescreenAction, SolverConfig};
+use bouncer::config::SolverConfig;
 use bouncer::feedback::{FeedbackHistory, FeedbackSession, HistoryScope, QueryLimits};
 use bouncer::model::{
     AssistantTurn, ChatMessage, Classification, ModelClient, SolverAnswer, ToolCall, ToolSpec,
@@ -100,8 +100,6 @@ fn cfg(max_tool_calls: usize, max_turns: usize) -> SolverConfig {
         max_tool_calls,
         max_turns,
         timeout_secs: 30,
-        item_prescreen_threshold: 1,
-        on_item_prescreen_hit: ItemPrescreenAction::Quarantine,
     }
 }
 

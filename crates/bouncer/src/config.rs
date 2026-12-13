@@ -343,82 +343,58 @@ pub enum McpTransportConfig {
 }
 
 /// The built-in answer stage the reader and reviewer run, derived from the owner's config.
-#[derive(Debug, Clone)]
 pub struct PipelineConfig {
-    pub input_checks: Vec<InputCheckConfig>,
     pub solver: SolverConfig,
-    pub output_checks: Vec<OutputCheckConfig>,
+    pub(crate) consent_prompt: String,
+    pub(crate) redaction: bouncer_guard::RedactConfig,
 }
 
-const CONSENT_CHECK: &str = "consent";
 const CONSENT_PROMPT: &str = "You check one answer before Bouncer sends it to an external agent on the owner's behalf. \
      Reply \"match\" when the answer reveals something the owner wants to approve first: anything their preferences \
      below ask to approve, where the owner is or will be, health, money, credentials, or private details about \
      other people. Reply \"uncertain\" when you cannot tell, and \"allow\" otherwise.";
 
 impl PipelineConfig {
-    pub fn from_config(cfg: &Config) -> Self {
-        let model = cfg.agent_model().to_string();
+    pub fn from_config(cfg: &Config) -> anyhow::Result<Self> {
         let mut consent_prompt = CONSENT_PROMPT.to_string();
         if let Some(instructions) = &cfg.agent.instructions {
             consent_prompt.push_str("\n<<owner_preferences>>\n");
             consent_prompt.push_str(instructions);
             consent_prompt.push_str("\n<</owner_preferences>>");
         }
-        Self {
-            input_checks: vec![InputCheckConfig::Prescreen {
-                threshold: PRESCREEN_THRESHOLD,
-                on_match: InputAction::Deny,
-            }],
+        let mut protect_terms = Vec::new();
+        if let Some(name) = &cfg.agent.protect_terms_env {
+            let terms = std::env::var(name).map_err(|_| {
+                anyhow::anyhow!(
+                    "agent.protect_terms_env must reference a readable environment variable"
+                )
+            })?;
+            protect_terms.extend(
+                terms
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
+            if protect_terms.is_empty() {
+                bail!("agent.protect_terms_env must supply at least one term");
+            }
+        }
+        Ok(Self {
             solver: SolverConfig {
-                model: model.clone(),
+                model: cfg.agent_model().to_string(),
                 instructions: cfg.agent.instructions.clone(),
                 max_tool_calls: cfg.limits.lookups,
                 max_turns: MAX_TURNS,
                 timeout_secs: cfg.limits.answer_time_secs,
-                item_prescreen_threshold: PRESCREEN_THRESHOLD,
-                on_item_prescreen_hit: ItemPrescreenAction::Quarantine,
             },
-            output_checks: vec![
-                OutputCheckConfig::QuoteVerify {
-                    on_fail: OutputAction::Deny,
-                },
-                OutputCheckConfig::Llm {
-                    name: CONSENT_CHECK.to_string(),
-                    model,
-                    prompt: consent_prompt,
-                    on_match: OutputAction::Approve,
-                    on_uncertain: OutputAction::Approve,
-                },
-                OutputCheckConfig::Redact {
-                    max_chars: cfg.limits.answer_chars,
-                    protect_terms_env: cfg.agent.protect_terms_env.clone(),
-                },
-            ],
-        }
+            consent_prompt,
+            redaction: bouncer_guard::RedactConfig {
+                protect_terms,
+                max_chars: cfg.limits.answer_chars,
+            },
+        })
     }
-}
-
-#[derive(Debug, Clone)]
-pub enum InputCheckConfig {
-    Prescreen {
-        threshold: u32,
-        on_match: InputAction,
-    },
-    Llm {
-        name: String,
-        model: String,
-        prompt: String,
-        on_match: InputAction,
-        on_uncertain: InputAction,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputAction {
-    Deny,
-    ApproveBeforeRun,
-    ApproveAfterRun,
 }
 
 #[derive(Debug, Clone)]
@@ -428,38 +404,6 @@ pub struct SolverConfig {
     pub max_tool_calls: usize,
     pub max_turns: usize,
     pub timeout_secs: u64,
-    pub item_prescreen_threshold: u32,
-    pub on_item_prescreen_hit: ItemPrescreenAction,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ItemPrescreenAction {
-    Quarantine,
-    Deny,
-}
-
-#[derive(Debug, Clone)]
-pub enum OutputCheckConfig {
-    Llm {
-        name: String,
-        model: String,
-        prompt: String,
-        on_match: OutputAction,
-        on_uncertain: OutputAction,
-    },
-    QuoteVerify {
-        on_fail: OutputAction,
-    },
-    Redact {
-        max_chars: usize,
-        protect_terms_env: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputAction {
-    Deny,
-    Approve,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -540,7 +484,6 @@ const EVERYTHING_MIN_EXPIRES_SECS: u64 = 60;
 const EVERYTHING_MAX_EXPIRES_SECS: u64 = 7 * 86_400;
 const EVERYTHING_MAX_OPTION_CHARS: usize = 12;
 const MAX_QUOTA_GRANTS: usize = 2;
-const PRESCREEN_THRESHOLD: u32 = 5;
 const MAX_TURNS: usize = 16;
 
 impl Config {
@@ -1008,12 +951,16 @@ permissions:
         );
         assert_eq!(agent.review, Review::Flagged);
         assert_eq!(cfg.approvals.expires_secs, 1_800);
-        let pipeline = PipelineConfig::from_config(&cfg);
+        let pipeline = PipelineConfig::from_config(&cfg).unwrap();
         assert_eq!(pipeline.solver.model, "local");
-        assert!(matches!(
-            pipeline.output_checks.last(),
-            Some(OutputCheckConfig::Redact { max_chars: 300, .. })
-        ));
+        assert_eq!(pipeline.redaction.max_chars, 300);
+    }
+
+    #[test]
+    fn missing_protected_terms_stop_startup() {
+        let cfg =
+            with("agent:\n  protect_terms_env: BOUNCER_TEST_UNSET_PROTECTED_TERMS\n").unwrap();
+        assert!(PipelineConfig::from_config(&cfg).is_err());
     }
 
     #[test]
@@ -1063,7 +1010,10 @@ permissions:
         );
         assert!(Config::from_yaml(&two).is_err());
         let chosen = Config::from_yaml(&format!("{two}agent:\n  model: big\n")).unwrap();
-        assert_eq!(PipelineConfig::from_config(&chosen).solver.model, "big");
+        assert_eq!(
+            PipelineConfig::from_config(&chosen).unwrap().solver.model,
+            "big"
+        );
         assert!(with("agent:\n  model: missing\n").is_err());
     }
 

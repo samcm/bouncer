@@ -361,6 +361,7 @@ impl FeedbackHistory {
         }
         lock_down(&mut projection)?;
         Ok(FeedbackSession {
+            has_decisions: projection.total_changes() > 0,
             conn: Mutex::new(projection),
             schema: schema_description(&limits),
             limits,
@@ -484,6 +485,7 @@ fn authorize(ctx: AuthContext<'_>) -> Authorization {
 
 /// One suggestion conversation's read-only view of its scoped history.
 pub struct FeedbackSession {
+    pub(crate) has_decisions: bool,
     conn: Mutex<Connection>,
     limits: QueryLimits,
     schema: String,

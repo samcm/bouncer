@@ -1,4 +1,4 @@
-use crate::config::{ItemPrescreenAction, SolverConfig};
+use crate::config::SolverConfig;
 use crate::model::{ChatMessage, ModelClient, SolverAnswer, ToolSpec};
 use crate::permissions::{Claim, Disclosure};
 use crate::pipeline::{Audit, Deps, FALLBACK_ANSWER};
@@ -56,18 +56,17 @@ pub async fn solve(
     let mut sources = Vec::new();
     let mut requires_consent = false;
     let mut calls_made = 0usize;
-    let item_screen = PrescreenConfig {
-        quarantine_threshold: cfg.item_prescreen_threshold,
-    };
+    let item_screen = PrescreenConfig::default();
 
-    let mut tools = catalog.specs().to_vec();
+    let mut tools = Vec::new();
     if deps.permissions.has_sources() {
         tools.push(ToolSpec {
             name: ANSWER_FIELDS.to_string(),
-            description: "When one record answers the question, finish with this lookup. Bouncer reads the named fields from the owner's record and answers with just their labels and values.".to_string(),
+            description: "Look up one record by ID and answer with only the requested fields. This completes the answer without a separate HTTP request. Use search first only if you need the ID.".to_string(),
             parameters: deps.permissions.claim_schema(),
         });
     }
+    tools.extend_from_slice(catalog.specs());
     if !tools.is_empty() {
         for _ in 0..cfg.max_turns {
             let turn = deps
@@ -131,9 +130,6 @@ pub async fn solve(
                 let content = if screened.decision == PrescreenDecision::Quarantine {
                     let rule = screened.matched_rules.first().map(|r| format!("{r:?}"));
                     audit.push(&stage, "quarantined", rule, Some(started));
-                    if cfg.on_item_prescreen_hit == ItemPrescreenAction::Deny {
-                        return Err(SolveFailure::ItemDenied);
-                    }
                     WITHHELD.to_string()
                 } else {
                     audit.push(&stage, outcome, None, Some(started));

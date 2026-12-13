@@ -102,7 +102,6 @@ fn choice_ids(choices: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The typed text of custom edits must never reach disk.
 fn assert_not_on_disk(h: &Harness, texts: &[&str]) {
     let db = h.state.config.database.clone();
     let mut bytes = std::fs::read(&db).unwrap();
@@ -259,6 +258,7 @@ async fn denied_hold_answers_dunno() {
     let h = harness(DEFAULT_PERMISSIONS, model, &[]);
 
     let (_, denied) = ask(&h.app, KEY_A, "First?").await;
+    tick(&h.state).await.unwrap();
     let pending = h.state.store.pending_approvals().unwrap();
     approvals::decide(
         &h.state.config,
@@ -951,6 +951,7 @@ async fn approved_release_is_rechecked_against_current_permissions() {
     );
     let (_, held) = ask(&h.app, KEY_A, "When do I land?").await;
     assert_eq!(held.status, RequestStatus::PendingApproval);
+    tick(&h.state).await.unwrap();
 
     let db = h.state.config.database.to_str().unwrap().to_string();
     let revoked = bouncer::config::Config::from_yaml(&format!(

@@ -200,18 +200,23 @@ impl Standing for StandingPermissions {
             .feedback
             .session(&proof.history_scope(held.client), Default::default())?;
         let mut audit = Audit::new(held.request_id, held.client);
-        let ranked = suggestions::suggest(
-            &self.solver,
-            self.model.as_ref(),
-            &session,
-            Request {
-                client: held.client,
-                question: held.question,
-            },
-            eligible,
-            &mut audit,
-        )
-        .await;
+        let ranked = if session.has_decisions {
+            suggestions::suggest(
+                &self.solver,
+                self.model.as_ref(),
+                &session,
+                Request {
+                    client: held.client,
+                    question: held.question,
+                },
+                eligible,
+                &mut audit,
+            )
+            .await
+        } else {
+            audit.push("suggestions", "first_request", None, None);
+            eligible
+        };
         audit.persist(&self.permissions.store)?;
         let suggestions = ranked
             .iter()
@@ -283,34 +288,37 @@ impl Standing for StandingPermissions {
                 .position(|&x| x == id)
                 .context("option not shown")
         };
-        let choice = match d.choice {
-            SEND_ONCE => Choice::SendOnce,
-            DENY => Choice::Deny,
+        let record = |choice| {
+            self.permissions.feedback.record(&RecordedDecision {
+                id: d.approval_id.to_string(),
+                scope: proof.history_scope(d.client),
+                decided_at: d.decided_at,
+                resource: proof.claim.source,
+                fields: proof.claim.fields,
+                purpose: None,
+                shown,
+                choice,
+            })
+        };
+        match d.choice {
+            SEND_ONCE => record(Choice::SendOnce),
+            DENY => record(Choice::Deny),
             id => {
-                let grant = self
-                    .permissions
-                    .confirm(d.approval_id, d.revision, id)?
+                self.permissions
+                    .confirm(d.approval_id, d.revision, id, |rule| {
+                        record(if d.custom {
+                            Choice::Custom {
+                                from: d.custom_from.map(index).transpose()?,
+                                rule: rule.into(),
+                            }
+                        } else {
+                            Choice::Selected(index(id)?)
+                        })
+                    })?
                     .ok()
                     .context("permission no longer valid")?;
-                if d.custom {
-                    Choice::Custom {
-                        from: d.custom_from.map(index).transpose()?,
-                        rule: (&grant.rule).into(),
-                    }
-                } else {
-                    Choice::Selected(index(id)?)
-                }
+                Ok(())
             }
-        };
-        self.permissions.feedback.record(&RecordedDecision {
-            id: d.approval_id.to_string(),
-            scope: proof.history_scope(d.client),
-            decided_at: d.decided_at,
-            resource: proof.claim.source,
-            fields: proof.claim.fields,
-            purpose: None,
-            shown,
-            choice,
-        })
+        }
     }
 }

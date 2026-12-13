@@ -74,7 +74,7 @@ impl SourcesConfig {
                 .validate(cfg)
                 .with_context(|| format!("source '{name}'"))?;
             if !is_name(name, 24) {
-                bail!("source name '{name}' must be 1..=24 chars of [a-z0-9_]");
+                bail!("source name '{name}' must match [a-z][a-z0-9_]{{0,23}}");
             }
         }
         Ok(())
@@ -136,7 +136,7 @@ impl SourceConfig {
         for field in &self.fields {
             if !is_name(&field.name, 32) {
                 bail!(
-                    "field name '{}' must be 1..=32 chars of [a-z0-9_]",
+                    "field name '{}' must match [a-z][a-z0-9_]{{0,31}}",
                     field.name
                 );
             }
@@ -291,7 +291,7 @@ impl Source {
 }
 
 fn is_name(name: &str, max: usize) -> bool {
-    !name.is_empty()
+    name.starts_with(|c: char| c.is_ascii_lowercase())
         && name.len() <= max
         && name
             .chars()

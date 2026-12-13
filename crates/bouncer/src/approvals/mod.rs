@@ -3,7 +3,7 @@ pub mod standing;
 pub mod webhook;
 
 use crate::config::{ApproverConfig, Config};
-use crate::pipeline::{Deps, FALLBACK_ANSWER, run_approved};
+use crate::pipeline::{Deps, FALLBACK_ANSWER, run_pipeline};
 use crate::policy::{Disclosure, Release};
 use crate::secrets::Secrets;
 use crate::server::{AppState, settle};
@@ -392,6 +392,9 @@ pub fn reason_text(code: &str) -> String {
 }
 
 pub fn ticket(cfg: &Config, store: &Store, approval: &ApprovalRecord) -> anyhow::Result<Ticket> {
+    if approval.kind == ApprovalKind::Release && approval.offers.is_none() {
+        bail!("approval choices are still being prepared; try again shortly");
+    }
     let request = match &approval.request_id {
         Some(id) => store.get_request(id)?,
         None => None,
@@ -465,7 +468,9 @@ pub fn decide(
         Ok(a) => a,
         Err(e) => return Ok(Err(e)),
     };
-    if decision.revision != approval.revision {
+    if decision.revision != approval.revision
+        || (approval.kind == ApprovalKind::Release && approval.offers.is_none())
+    {
         return Ok(Err(DecideError::StaleRevision));
     }
     let ids: Vec<String> = choices(cfg, &approval, approval.preview.as_ref())
@@ -691,6 +696,9 @@ pub async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
 async fn step(state: &Arc<AppState>, approval: ApprovalRecord) -> anyhow::Result<()> {
     let store = &state.store;
     let mut approval = ensure_offers(state, approval).await?;
+    if approval.state != ApprovalState::Pending || approval.expires_at <= now_unix() {
+        return Ok(());
+    }
     let ticket = ticket(&state.config, store, &approval)?;
     if !ticket.has_context()
         || (approval.kind == ApprovalKind::Quota
@@ -950,7 +958,7 @@ async fn run_after_approval(state: &Arc<AppState>, id: &str, client: &str) -> an
     let question = request
         .question
         .context("approved request has no stored question")?;
-    let outcome = run_approved(
+    let outcome = run_pipeline(
         id,
         client,
         &question,

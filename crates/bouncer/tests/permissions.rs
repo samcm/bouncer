@@ -175,7 +175,7 @@ impl World {
         let offer = self.perms.offer(&approval, 1, rule).unwrap();
         self.decide(&approval, "approved", 1, &offer.id);
         self.perms
-            .confirm(&approval, 1, &offer.id)
+            .confirm(&approval, 1, &offer.id, |_| Ok(()))
             .unwrap()
             .expect("grant")
     }
@@ -366,6 +366,51 @@ async fn free_text_from_a_permissioned_connector_always_needs_consent() {
 }
 
 #[tokio::test]
+async fn a_failed_confirmation_cannot_leave_an_active_permission() {
+    let w = world().await;
+    let mut model = StubModel::answering("unused");
+    model.tool_plan.push((
+        "answer_fields".into(),
+        json!({"source":"flights", "record":"QF1", "fields":["arrival_terminal"]}).to_string(),
+    ));
+    let h = harness(
+        &sections(&sources_yaml(
+            &w.base,
+            "/arrival/terminal",
+            "/passenger/self",
+        )),
+        model,
+        &[],
+    );
+    let question = "Arrival terminal?";
+    let (_, held) = ask(&h.app, KEY_A, question).await;
+    let state = &h.state;
+    tick(state).await.unwrap();
+    let approval = state.store.pending_approvals().unwrap().remove(0);
+    let snapshot = ticket(&state.config, &state.store, &approval).unwrap();
+    let displayed: Vec<_> = snapshot.choices.iter().map(|c| &c.id).collect();
+    assert_eq!(displayed.len(), 5);
+    let feedback =
+        rusqlite::Connection::open(format!("{}.feedback", state.config.database.display()))
+            .unwrap();
+    feedback.execute_batch("CREATE TRIGGER reject_decisions BEFORE INSERT ON decisions BEGIN SELECT RAISE(ABORT, 'write failed'); END;").unwrap();
+    let (status, _) = send(
+        &h.app,
+        "POST",
+        &format!("/v1/approvals/{}", approval.id),
+        Some(DECISION_KEY),
+        Some(json!({"revision":1,"choice":displayed[1],"displayed":displayed})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    tick(state).await.unwrap();
+    let denied = get_request(&h.app, KEY_A, &held.id).await;
+    assert_eq!(denied.reason.as_deref(), Some("confirmation_failed"));
+    assert!(state.permissions.list(None).unwrap().is_empty());
+    assert_eq!(ask(&h.app, KEY_A, question).await.0, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
 async fn edited_permission_and_feedback_survive_restart_until_revoked() {
     let w = world().await;
     let history = Hits::default();
@@ -403,6 +448,17 @@ async fn edited_permission_and_feedback_survive_restart_until_revoked() {
         let (status, held) = ask(&app, KEY_A, both).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{held:?}");
         assert_eq!(held.answer, None);
+        let preparing = state.store.pending_approvals().unwrap().remove(0);
+        assert!(ticket(&config, &state.store, &preparing).is_err());
+        let (status, _) = send(
+            &app,
+            "POST",
+            &format!("/v1/approvals/{}", preparing.id),
+            Some(DECISION_KEY),
+            Some(json!({"revision":1,"choice":"send_once","displayed":["send_once","deny"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
         tick(&state).await.unwrap();
         let approval = state.store.pending_approvals().unwrap().remove(0);
         let snapshot = ticket(&config, &state.store, &approval).unwrap();
@@ -502,7 +558,6 @@ async fn edited_permission_and_feedback_survive_restart_until_revoked() {
     assert_eq!(
         rows,
         [
-            json!([]),
             json!([["custom", 2, "group", "record", "arrival_terminal", null]]),
             json!([[
                 "custom",
@@ -709,47 +764,49 @@ async fn only_the_selected_offer_at_the_decided_revision_creates_a_grant() {
     let suggested = w.perms.offer(&approval, 1, &valid).unwrap();
     let custom = w.perms.offer(&approval, 3, &valid).unwrap();
 
-    let pending = w.perms.confirm(&approval, 1, &suggested.id).unwrap();
+    let confirm = |approval: &str, revision, offer: &str| {
+        w.perms
+            .confirm(approval, revision, offer, |_| Ok(()))
+            .unwrap()
+    };
+    let pending = confirm(&approval, 1, &suggested.id);
     assert_eq!(pending, Err(ConfirmError::NotSelected));
 
     w.decide(&approval, "approved", 2, "send_once");
     assert_eq!(
-        w.perms.confirm(&approval, 2, &suggested.id).unwrap(),
+        confirm(&approval, 2, &suggested.id),
         Err(ConfirmError::NotSelected)
     );
 
     w.decide(&approval, "denied", 2, &suggested.id);
     assert_eq!(
-        w.perms.confirm(&approval, 2, &suggested.id).unwrap(),
+        confirm(&approval, 2, &suggested.id),
         Err(ConfirmError::NotSelected)
     );
 
     w.decide(&approval, "approved", 2, &custom.id);
     assert_eq!(
-        w.perms.confirm(&approval, 2, &custom.id).unwrap(),
+        confirm(&approval, 2, &custom.id),
         Err(ConfirmError::OfferNotFound),
         "an offer frozen at a later revision was never displayed at revision 2"
     );
 
     w.decide(&approval, "approved", 2, &suggested.id);
     assert_eq!(
-        w.perms.confirm(&approval, 1, &suggested.id).unwrap(),
+        confirm(&approval, 1, &suggested.id),
         Err(ConfirmError::NotSelected)
     );
     let other = w.approval("client_a");
     assert_eq!(
-        w.perms.confirm(&other, 2, &suggested.id).unwrap(),
+        confirm(&other, 2, &suggested.id),
         Err(ConfirmError::OfferNotFound)
     );
-    let grant = w
-        .perms
-        .confirm(&approval, 2, &suggested.id)
-        .unwrap()
+    let grant = confirm(&approval, 2, &suggested.id)
         .expect("suggestion frozen at revision 1 and selected at revision 2");
     assert_eq!(grant.approval_id, approval);
     assert_eq!(&grant.rule, valid.rule());
     assert_eq!(
-        w.perms.confirm(&approval, 2, &suggested.id).unwrap(),
+        confirm(&approval, 2, &suggested.id),
         Err(ConfirmError::AlreadyGranted)
     );
 
@@ -761,7 +818,7 @@ async fn only_the_selected_offer_at_the_decided_revision_creates_a_grant() {
     w.decide(&gated, "approved", 1, &offer.id);
     w.policy.0.store(false, Ordering::SeqCst);
     assert_eq!(
-        w.perms.confirm(&gated, 1, &offer.id).unwrap(),
+        confirm(&gated, 1, &offer.id),
         Err(ConfirmError::Invalid(RuleError::PolicyForbids))
     );
 }
@@ -953,7 +1010,9 @@ async fn changing_how_the_source_reads_a_field_invalidates_its_grants() {
     let offer = w.perms.offer(&approval, 1, &valid).unwrap();
     w.decide(&approval, "approved", 1, &offer.id);
     assert_eq!(
-        remapped.confirm(&approval, 1, &offer.id).unwrap(),
+        remapped
+            .confirm(&approval, 1, &offer.id, |_| Ok(()))
+            .unwrap(),
         Err(ConfirmError::SourceChanged)
     );
 }
@@ -1064,6 +1123,9 @@ fn sources_must_be_verifiable_http_records() {
         Config::from_yaml(&format!("{base}{connectors}{}", source(body)))
     };
     assert!(load(http, "    record: /flights/{record}\n").is_ok());
+    let valid = format!("{base}{http}{}", source("    record: /flights/{record}\n"));
+    assert!(Config::from_yaml(&valid.replace("flights:", "2flights:")).is_err());
+    assert!(Config::from_yaml(&valid.replace("arrival_time", "_time")).is_err());
     assert!(load(mcp, "    record: /flights/{record}\n").is_err());
     assert!(load("", "    record: /flights/{record}\n").is_err());
     assert!(load(http, "    record: /flights/x{record}\n").is_err());

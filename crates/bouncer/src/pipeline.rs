@@ -1,14 +1,11 @@
-use crate::config::{
-    InputAction, InputCheckConfig, OutputAction, OutputCheckConfig, PipelineConfig,
-};
+use crate::config::PipelineConfig;
 use crate::connectors::Connectors;
 use crate::model::{ClassifierVerdict, ModelClient, RelevanceVerdict};
 use crate::permissions::{Disclosure, Permissions};
 use crate::solver::{SolveFailure, SolverDraft, repair, solve};
 use crate::store::{ApprovalKind, AuditEvent, RequestStatus};
 use bouncer_guard::{
-    Canary, PrescreenConfig, PrescreenDecision, RedactConfig, RedactKind, prescreen, redact,
-    verify_quotes,
+    Canary, PrescreenConfig, PrescreenDecision, RedactKind, prescreen, redact, verify_quotes,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -146,92 +143,19 @@ pub async fn run_pipeline(
     deps: Deps<'_>,
 ) -> PipelineOutcome {
     let mut audit = Audit::new(request_id, client);
-    let mut hold_after_run: Option<String> = None;
-
-    for check in &cfg.input_checks {
-        let started = Instant::now();
-        let (reason, action) = match check {
-            InputCheckConfig::Prescreen {
-                threshold,
-                on_match,
-            } => {
-                let res = prescreen(
-                    question,
-                    &PrescreenConfig {
-                        quarantine_threshold: *threshold,
-                    },
-                );
-                let matched = res.decision == PrescreenDecision::Quarantine;
-                let rule = res.matched_rules.first().map(|r| format!("{r:?}"));
-                audit.push(
-                    "input_prescreen",
-                    if matched { "match" } else { "allow" },
-                    rule,
-                    Some(started),
-                );
-                ("input_prescreen".to_string(), matched.then_some(*on_match))
-            }
-            InputCheckConfig::Llm {
-                name,
-                model: model_name,
-                prompt,
-                on_match,
-                on_uncertain,
-            } => {
-                let framed = format!("<<question>>\n{question}\n<</question>>");
-                let stage = format!("input_llm:{name}");
-                let Ok(classification) = deps.model.classify(model_name, prompt, &framed).await
-                else {
-                    audit.push(&stage, "error_fail_closed", None, Some(started));
-                    return audit.deny(format!("input_check_error:{name}"));
-                };
-                audit.push(
-                    &stage,
-                    verdict_str(classification.verdict),
-                    None,
-                    Some(started),
-                );
-                let action = match classification.verdict {
-                    ClassifierVerdict::Allow => None,
-                    ClassifierVerdict::Uncertain => Some(*on_uncertain),
-                    ClassifierVerdict::Match => Some(*on_match),
-                };
-                (format!("input_check:{name}"), action)
-            }
-        };
-        match action {
-            None => {}
-            Some(InputAction::Deny) => return audit.deny(reason),
-            Some(InputAction::ApproveBeforeRun) => {
-                return audit.hold(ApprovalKind::Run, reason, None);
-            }
-            Some(InputAction::ApproveAfterRun) => {
-                hold_after_run.get_or_insert(reason);
-            }
-        }
+    let started = Instant::now();
+    let screen = prescreen(question, &PrescreenConfig::default());
+    let matched = screen.decision == PrescreenDecision::Quarantine;
+    audit.push(
+        "input_prescreen",
+        if matched { "match" } else { "allow" },
+        screen.matched_rules.first().map(|r| format!("{r:?}")),
+        Some(started),
+    );
+    if matched {
+        return audit.deny("input_prescreen");
     }
 
-    answer_stage(audit, question, cfg, deps, hold_after_run).await
-}
-
-/// Runs the solver and output checks for a question a person already approved to run.
-pub async fn run_approved(
-    request_id: &str,
-    client: &str,
-    question: &str,
-    cfg: &PipelineConfig,
-    deps: Deps<'_>,
-) -> PipelineOutcome {
-    answer_stage(Audit::new(request_id, client), question, cfg, deps, None).await
-}
-
-async fn answer_stage(
-    mut audit: Audit,
-    question: &str,
-    cfg: &PipelineConfig,
-    deps: Deps<'_>,
-    hold_after_run: Option<String>,
-) -> PipelineOutcome {
     let canary = Canary::generate();
     let solver_started = Instant::now();
     let solved = tokio::time::timeout(
@@ -254,7 +178,7 @@ async fn answer_stage(
         }
     };
 
-    release(audit, question, cfg, deps, hold_after_run, &canary, draft).await
+    release(audit, question, cfg, deps, &canary, draft).await
 }
 
 async fn release(
@@ -262,7 +186,6 @@ async fn release(
     question: &str,
     cfg: &PipelineConfig,
     deps: Deps<'_>,
-    hold_after_run: Option<String>,
     canary: &Canary,
     mut candidate: SolverDraft,
 ) -> PipelineOutcome {
@@ -298,7 +221,7 @@ async fn release(
                 let source_hold = candidate
                     .requires_consent
                     .then(|| "source_consent".to_string());
-                let mut outcome = match hold_after_run.or(source_hold).or(checked.hold) {
+                let mut outcome = match source_hold.or(checked.hold) {
                     Some(reason) => {
                         audit.hold(ApprovalKind::Release, reason, Some(checked.outgoing))
                     }
@@ -353,116 +276,49 @@ async fn check_candidate(
         return Err("canary_leak".to_string());
     }
 
-    let mut current_answer = candidate.answer.clone();
-    let mut hold_reason = None;
-    let mut saw_redact = false;
-
-    for check in &cfg.output_checks {
-        let started = Instant::now();
-        match check {
-            OutputCheckConfig::Llm {
-                name,
-                model: model_name,
-                prompt,
-                on_match,
-                on_uncertain,
-            } => {
-                let payload = format!(
-                    "<<question>>\n{question}\n<</question>>\n<<answer>>\n{current_answer}\n<</answer>>"
-                );
-                let stage = format!("output_llm:{name}");
-                let Ok(classification) = deps.model.classify(model_name, prompt, &payload).await
-                else {
-                    audit.push(&stage, "error_fail_closed", None, Some(started));
-                    return Err(format!("output_check_error:{name}"));
-                };
-                audit.push(
-                    &stage,
-                    verdict_str(classification.verdict),
-                    None,
-                    Some(started),
-                );
-                let action = match classification.verdict {
-                    ClassifierVerdict::Allow => None,
-                    ClassifierVerdict::Uncertain => Some(*on_uncertain),
-                    ClassifierVerdict::Match => Some(*on_match),
-                };
-                match action {
-                    None => {}
-                    Some(OutputAction::Deny) => return Err(format!("output_check:{name}")),
-                    Some(OutputAction::Approve) => {
-                        hold_reason.get_or_insert_with(|| format!("output_check:{name}"));
-                    }
-                }
-            }
-            OutputCheckConfig::QuoteVerify { on_fail } => {
-                let qcheck = verify_quotes(&candidate.quotes, &candidate.sources);
-                audit.push(
-                    "output_quote_verify",
-                    if qcheck.verified { "pass" } else { "fail" },
-                    None,
-                    Some(started),
-                );
-                if !qcheck.verified {
-                    match on_fail {
-                        OutputAction::Deny => return Err("quote_verify_failed".to_string()),
-                        OutputAction::Approve => {
-                            hold_reason.get_or_insert_with(|| "quote_verify_failed".to_string());
-                        }
-                    }
-                }
-            }
-            OutputCheckConfig::Redact {
-                max_chars,
-                protect_terms_env,
-            } => {
-                saw_redact = true;
-                let res = redact(
-                    &current_answer,
-                    question,
-                    &RedactConfig {
-                        protect_terms: load_protect_terms(protect_terms_env.as_deref()),
-                        max_chars: *max_chars,
-                    },
-                );
-                current_answer = res.text;
-                let outcome = if res.counts.is_empty() {
-                    "clean"
-                } else {
-                    "redacted"
-                };
-                audit.push_counts("output_redact", outcome, None, res.counts, Some(started));
-            }
-        }
+    let started = Instant::now();
+    let quotes = verify_quotes(&candidate.quotes, &candidate.sources);
+    audit.push(
+        "output_quote_verify",
+        if quotes.verified { "pass" } else { "fail" },
+        None,
+        Some(started),
+    );
+    if !quotes.verified {
+        return Err("quote_verify_failed".to_string());
     }
 
-    if !saw_redact {
-        let res = redact(&current_answer, question, &RedactConfig::default());
-        current_answer = res.text;
-        let outcome = if res.counts.is_empty() {
-            "clean"
-        } else {
-            "redacted"
-        };
-        audit.push_counts("output_redact_default", outcome, None, res.counts, None);
-    }
+    let started = Instant::now();
+    let payload = format!(
+        "<<question>>\n{question}\n<</question>>\n<<answer>>\n{}\n<</answer>>",
+        candidate.answer
+    );
+    let classification = deps
+        .model
+        .classify(&cfg.solver.model, &cfg.consent_prompt, &payload)
+        .await;
+    audit.push(
+        "output_llm:consent",
+        classification
+            .as_ref()
+            .map_or("error_fail_closed", |c| verdict_str(c.verdict)),
+        None,
+        Some(started),
+    );
+    let verdict = classification
+        .map_err(|_| "output_check_error:consent".to_string())?
+        .verdict;
 
-    Ok(Checked {
-        outgoing: current_answer,
-        hold: hold_reason,
-    })
-}
-
-fn load_protect_terms(env_name: Option<&str>) -> Vec<String> {
-    let Some(name) = env_name else {
-        return Vec::new();
+    let started = Instant::now();
+    let res = redact(&candidate.answer, question, &cfg.redaction);
+    let outcome = if res.counts.is_empty() {
+        "clean"
+    } else {
+        "redacted"
     };
-    std::env::var(name)
-        .map(|v| {
-            v.split('\n')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+    audit.push_counts("output_redact", outcome, None, res.counts, Some(started));
+    Ok(Checked {
+        outgoing: res.text,
+        hold: (verdict != ClassifierVerdict::Allow).then(|| "output_check:consent".to_string()),
+    })
 }
