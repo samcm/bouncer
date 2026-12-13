@@ -46,6 +46,17 @@ impl PathPattern {
         })
     }
 
+    fn overlaps(&self, other: &Self) -> bool {
+        for (left, right) in self.segments.iter().zip(&other.segments) {
+            match (left, right) {
+                (Segment::Rest, _) | (_, Segment::Rest) => return true,
+                (Segment::Literal(a), Segment::Literal(b)) if a != b => return false,
+                _ => {}
+            }
+        }
+        self.segments.len() == other.segments.len()
+    }
+
     fn matches(&self, parts: &[&str]) -> bool {
         let mut i = 0;
         for segment in &self.segments {
@@ -120,12 +131,9 @@ impl HttpConnector {
             .iter()
             .map(|p| PathPattern::parse(p))
             .collect::<anyhow::Result<_>>()?;
-        let description = description.clone().unwrap_or_else(|| {
-            format!(
-                "Read-only HTTP API '{name}'. Allowed paths: {}.",
-                allowed_paths.join(", ")
-            )
-        });
+        let description = description
+            .clone()
+            .unwrap_or_else(|| format!("Read-only HTTP API '{name}'."));
         Ok(Self {
             name: name.clone(),
             description,
@@ -137,6 +145,10 @@ impl HttpConnector {
             http: crate::http::client(Duration::from_secs(*timeout_secs))?,
             secrets,
         })
+    }
+
+    pub(super) fn exclude(&mut self, reserved: &PathPattern) {
+        self.allowed.retain(|path| !path.overlaps(reserved));
     }
 
     fn fenced_url(&self, path: &str, query: Option<&Map<String, Value>>) -> anyhow::Result<Url> {
@@ -197,6 +209,9 @@ impl Connector for HttpConnector {
     }
 
     async fn tools(&self) -> anyhow::Result<Vec<ConnectorTool>> {
+        if self.allowed.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut properties = json!({
             "path": {
                 "type": "string",

@@ -49,6 +49,10 @@ fn rfc3339(unix: i64) -> String {
 async fn travel_api(flights: Flights) -> String {
     let app = Router::new()
         .route(
+            "/api/search",
+            get(|| async { Json(json!([{"id":"QF1", "terminal":"Terminal 2"}])) }),
+        )
+        .route(
             "/api/flights/{id}",
             get(
                 |State(f): State<Flights>, Path(id): Path<String>| async move {
@@ -340,23 +344,27 @@ async fn completions(State(history): State<Hits>, Json(body): Json<Value>) -> Js
 #[tokio::test]
 async fn free_text_from_a_permissioned_connector_always_needs_consent() {
     let w = world().await;
-    let mut model = StubModel::answering("Terminal 2");
-    model.tool_plan.push((
-        "travel__request".into(),
-        json!({"path":"/flights/QF1"}).to_string(),
-    ));
-    let h = harness(
-        &sections(&sources_yaml(
-            &w.base,
-            "/arrival/terminal",
-            "/passenger/self",
-        )),
-        model,
-        &[],
+    let sources = sources_yaml(&w.base, "/arrival/terminal", "/passenger/self").replace(
+        "/huge/*]",
+        "/huge/*, /search, /flights/QF1, /trips/**, /**]",
     );
+    let mut model = StubModel::answering("Terminal 2");
+    model.quotes.push("Terminal 2".into());
+    for path in ["/search", "/flights/QF1", "/trips/T1/flights"] {
+        model
+            .tool_plan
+            .push(("travel__request".into(), json!({"path":path}).to_string()));
+    }
+    let h = harness(&sections(&sources), model, &[]);
     let (status, held) = ask(&h.app, KEY_A, "Arrival terminal?").await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(held.answer, None);
+    {
+        let results = h.model.tool_results.lock().unwrap();
+        assert!(results[0].contains("Terminal 2"));
+        assert!(results[1].contains("not allowed"));
+        assert!(results[2].contains("not allowed"));
+    }
     tick(&h.state).await.unwrap();
     let approval = h.state.store.pending_approvals().unwrap().remove(0);
     let snapshot = ticket(&h.state.config, &h.state.store, &approval).unwrap();
@@ -384,6 +392,7 @@ async fn a_failed_confirmation_cannot_leave_an_active_permission() {
     );
     let question = "Arrival terminal?";
     let (_, held) = ask(&h.app, KEY_A, question).await;
+    assert_eq!(*h.model.offered_tools.lock().unwrap(), ["answer_fields"]);
     let state = &h.state;
     tick(state).await.unwrap();
     let approval = state.store.pending_approvals().unwrap().remove(0);

@@ -24,7 +24,7 @@ pub struct Config {
     #[serde(default)]
     pub connectors: Vec<ConnectorConfig>,
     #[serde(default)]
-    pub sources: Option<crate::permissions::SourcesConfig>,
+    pub sources: crate::permissions::SourcesConfig,
     #[serde(default)]
     pub approvals: ApprovalsConfig,
     #[serde(default)]
@@ -694,9 +694,7 @@ impl Config {
             bail!("limits answer_chars and lookups must be positive");
         }
 
-        if let Some(sources) = &self.sources {
-            sources.validate(self)?;
-        }
+        self.sources.validate(self)?;
         self.validate_approvals()?;
         Ok(())
     }

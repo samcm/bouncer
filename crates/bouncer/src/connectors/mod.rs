@@ -50,8 +50,12 @@ impl Connectors {
             .iter()
             .map(|c| -> anyhow::Result<Arc<dyn Connector>> {
                 Ok(match c {
-                    ConnectorConfig::Http { .. } => {
-                        Arc::new(http::HttpConnector::new(c, secrets.clone())?)
+                    ConnectorConfig::Http { name, .. } => {
+                        let mut connector = http::HttpConnector::new(c, secrets.clone())?;
+                        for path in cfg.sources.reserved_paths(name) {
+                            connector.exclude(&http::PathPattern::parse(&path)?);
+                        }
+                        Arc::new(connector)
                     }
                     ConnectorConfig::Mcp { .. } => {
                         Arc::new(mcp::McpConnector::new(c, secrets.clone())?)

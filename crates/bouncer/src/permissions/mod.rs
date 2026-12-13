@@ -233,8 +233,8 @@ impl Permissions {
             .context("failed to initialize standing permission tables")?;
         let sources = config
             .sources
+            .0
             .iter()
-            .flat_map(|s| &s.0)
             .map(|(name, cfg)| Ok((name.clone(), Source::new(cfg, config, secrets.clone())?)))
             .collect::<anyhow::Result<_>>()?;
         let mut feedback_path = config.database.clone();

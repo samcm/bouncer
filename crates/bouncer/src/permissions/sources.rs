@@ -68,6 +68,19 @@ pub struct FieldConfig {
 }
 
 impl SourcesConfig {
+    pub(crate) fn reserved_paths(&self, connector: &str) -> impl Iterator<Item = String> {
+        self.0
+            .values()
+            .filter(move |s| s.connector == connector)
+            .flat_map(|s| {
+                std::iter::once(s.record.replace(RECORD_PLACEHOLDER, "*")).chain(
+                    s.group_records
+                        .as_ref()
+                        .map(|g| g.path.replace(GROUP_PLACEHOLDER, "*")),
+                )
+            })
+    }
+
     pub fn validate(&self, cfg: &Config) -> anyhow::Result<()> {
         for (name, source) in &self.0 {
             source
