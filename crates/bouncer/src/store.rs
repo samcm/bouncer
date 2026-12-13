@@ -177,7 +177,9 @@ impl Store {
                  applied INTEGER NOT NULL DEFAULT 0,
                  created_at INTEGER NOT NULL,
                  expires_at INTEGER NOT NULL,
-                 decided_at INTEGER
+                 decided_at INTEGER,
+                 revision INTEGER NOT NULL DEFAULT 1,
+                 selected_choice TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_approvals_open
                  ON approvals(applied, state);
@@ -212,7 +214,7 @@ impl Store {
         })
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

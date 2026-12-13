@@ -19,6 +19,8 @@ pub struct Config {
     pub credential_brokers: BTreeMap<String, BrokerConfig>,
     #[serde(default)]
     pub connectors: Vec<ConnectorConfig>,
+    #[serde(default)]
+    pub sources: Option<crate::permissions::SourcesConfig>,
     pub pipeline: PipelineConfig,
     #[serde(default)]
     pub approvals: ApprovalsConfig,
@@ -601,6 +603,9 @@ impl Config {
             }
         }
 
+        if let Some(sources) = &self.sources {
+            sources.validate(self)?;
+        }
         self.validate_approvals()?;
         Ok(())
     }

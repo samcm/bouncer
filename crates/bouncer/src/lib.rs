@@ -4,6 +4,7 @@ pub mod connectors;
 pub mod http;
 pub mod mcp_server;
 pub mod model;
+pub mod permissions;
 pub mod pipeline;
 pub mod secrets;
 pub mod server;

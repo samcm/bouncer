@@ -2,6 +2,7 @@ use crate::approvals::{self, Approver, DecideError};
 use crate::config::{ClientConfig, Config, QuotaAction};
 use crate::connectors::Connectors;
 use crate::model::ModelClient;
+use crate::permissions::{Grant, NoStanding, Permissions};
 use crate::pipeline::{Deps, run_pipeline};
 use crate::secrets::Secrets;
 use crate::store::{
@@ -12,7 +13,7 @@ use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,6 +33,7 @@ pub struct AppState {
     pub connectors: Connectors,
     pub approver: Arc<dyn Approver>,
     pub approvals_wake: Notify,
+    pub permissions: Arc<Permissions>,
 }
 
 impl AppState {
@@ -43,6 +45,12 @@ impl AppState {
     ) -> anyhow::Result<Self> {
         let connectors = Connectors::from_config(&config, secrets.clone())?;
         let approver = approvals::approver_from_config(&config, secrets.clone())?;
+        let permissions = Arc::new(Permissions::new(
+            &config,
+            store.clone(),
+            secrets.clone(),
+            Arc::new(NoStanding),
+        )?);
         Ok(Self {
             config,
             store,
@@ -51,6 +59,7 @@ impl AppState {
             connectors,
             approver,
             approvals_wake: Notify::new(),
+            permissions,
         })
     }
 }
@@ -126,6 +135,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/requests/{id}", get(get_request))
         .route("/v1/approvals", get(list_approvals))
         .route("/v1/approvals/{id}", post(decide_approval))
+        .route("/v1/permissions", get(list_permissions))
+        .route("/v1/permissions/{id}", delete(revoke_permission))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     if let Some(mcp) = &state.config.mcp_server {
         let facade = Router::new()
@@ -345,6 +356,34 @@ async fn decide_approval(
             StatusCode::BAD_REQUEST,
             "invalid grant".to_string(),
         )),
+    }
+}
+
+async fn list_permissions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Grant>>, ApiError> {
+    authenticate_approver(&headers, &state.config)?;
+    state
+        .permissions
+        .list(None)
+        .map(Json)
+        .map_err(|_| ApiError::internal())
+}
+
+async fn revoke_permission(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    authenticate_approver(&headers, &state.config)?;
+    match state
+        .permissions
+        .revoke(&id)
+        .map_err(|_| ApiError::internal())?
+    {
+        Some(_) => Ok(StatusCode::NO_CONTENT),
+        None => Err(ApiError(StatusCode::NOT_FOUND, "not found".to_string())),
     }
 }
 
