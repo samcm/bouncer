@@ -1,6 +1,6 @@
 use crate::approvals::standing::{Edit, Standing, StandingPermissions};
 use crate::approvals::{self, Approver, DecideError, Decision, EditReply};
-use crate::config::{ClientConfig, Config, PipelineConfig};
+use crate::config::{ClientConfig, ClientPermissions, Config, PipelineConfig, parse_sha256};
 use crate::connectors::Connectors;
 use crate::model::ModelClient;
 use crate::permissions::{Grant, Permissions};
@@ -9,13 +9,18 @@ use crate::policy::{Disclosure, Policy, Release};
 use crate::secrets::Secrets;
 use crate::store::{ApprovalKind, ApprovalRecord, AuditEvent, RequestStatus, Store};
 use crate::vault::Vault;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use rmcp::handler::server::common::{schema_for_output, schema_for_type};
+use rmcp::schemars::{self, JsonSchema};
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,8 +29,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 const MAX_BODY_BYTES: usize = 8 * 1024;
-const MAX_QUESTION_CHARS: usize = 500;
-const MAX_PURPOSE_CHARS: usize = 200;
+pub(crate) const MAX_QUESTION_CHARS: usize = 500;
 
 pub struct AppState {
     pub config: Config,
@@ -76,6 +80,14 @@ impl AppState {
             permissions,
         })
     }
+
+    fn ask_permissions(&self, client: &str) -> Result<&ClientPermissions, ApiError> {
+        self.config
+            .permissions
+            .get(client)
+            .filter(|_| self.policy.may_ask(client))
+            .ok_or_else(|| ApiError(StatusCode::FORBIDDEN, "forbidden".to_string()))
+    }
 }
 
 pub fn build_secrets(config: &Config, store: &Arc<Store>) -> anyhow::Result<Arc<Secrets>> {
@@ -90,18 +102,52 @@ pub fn build_secrets(config: &Config, store: &Arc<Store>) -> anyhow::Result<Arc<
     )))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct AskRequest {
+    #[schemars(length(min = 1, max = MAX_QUESTION_CHARS), regex(pattern = r"\S"))]
     pub question: String,
-    #[serde(default)]
+    /// Why you are asking, shown privately to the owner during approval.
     pub purpose: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+impl<'de> Deserialize<'de> for AskRequest {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Object;
+
+        impl<'de> Visitor<'de> for Object {
+            type Value = AskRequest;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a question object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<AskRequest, M::Error> {
+                AskRequest::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        de.deserialize_map(Object)
+    }
+}
+
+impl AskRequest {
+    pub(crate) const INVALID_INPUT: &str = "expected a JSON object matching inputSchema";
+
+    pub(crate) fn rejected(message: &str) -> Value {
+        json!({
+            "accepted": false,
+            "error": message,
+            "inputSchema": schema_for_type::<Self>().as_ref(),
+        })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AskResponse {
     pub id: String,
     pub status: RequestStatus,
+    /// Only an answered request carries a released answer. A denial may contain a fallback.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,7 +183,7 @@ pub struct AuthedClient(pub String);
 pub fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz))
-        .route("/v1/ask", post(ask))
+        .route("/v1/ask", get(describe_ask).post(ask))
         .route("/v1/requests/{id}", get(get_request))
         .route("/v1/approvals", get(list_approvals))
         .route("/v1/approvals/{id}", post(decide_approval))
@@ -186,78 +232,106 @@ async fn healthz() -> StatusCode {
     StatusCode::OK
 }
 
+async fn describe_ask(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let client = authenticate(&headers, &state.config.clients)?;
+    let permissions = state.ask_permissions(&client.name)?;
+    let contract = json!({
+        "method": "POST",
+        "description": "Submit a question to this URL. Use the same API key to check its status.",
+        "headers": {"Content-Type": "application/json", "Prefer": "respond-async"},
+        "max_body_bytes": MAX_BODY_BYTES,
+        "inputSchema": schema_for_type::<AskRequest>().as_ref(),
+        "outputSchema": schema_for_output::<AskResponse>().as_ref(),
+        "quota": {"questions": permissions.questions.count, "window_seconds": permissions.questions.window_secs},
+        "review": permissions.review,
+        "approval_timeout_seconds": state.config.approvals.expires_secs,
+        "poll": {
+            "method": "GET",
+            "url_from_header": "Location",
+            "delay_seconds_from_header": "Retry-After",
+            "while": [RequestStatus::Processing, RequestStatus::PendingApproval],
+        },
+        "terminal": [RequestStatus::Answered, RequestStatus::Denied],
+    });
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(contract)))
+}
+
 async fn ask(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(payload): Json<AskRequest>,
-) -> Result<(StatusCode, Json<AskResponse>), ApiError> {
+    body: Result<Json<AskRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
     let client = authenticate(&headers, &state.config.clients)?;
+    let reject = |status: StatusCode, message: &str| {
+        Ok((status, Json(AskRequest::rejected(message))).into_response())
+    };
+    let Json(payload) = match body {
+        Ok(request) => request,
+        Err(err) => {
+            let message = match err.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => format!("body exceeds {MAX_BODY_BYTES} bytes"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => "expected application/json".to_string(),
+                _ => AskRequest::INVALID_INPUT.to_string(),
+            };
+            return reject(err.status(), &message);
+        }
+    };
     let respond_async = headers
         .get_all("prefer")
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .any(|v| v.trim().eq_ignore_ascii_case("respond-async"));
-    let resp = ask_as(
-        &state,
-        &client.name,
-        &payload.question,
-        payload.purpose.as_deref(),
-        respond_async,
-    )
-    .await?;
-    let code = match resp.status {
-        RequestStatus::Processing | RequestStatus::PendingApproval => StatusCode::ACCEPTED,
-        RequestStatus::Answered | RequestStatus::Denied => StatusCode::OK,
+    let resp = match ask_as(&state, &client.name, payload, respond_async).await {
+        Err(ApiError(StatusCode::BAD_REQUEST, message)) => {
+            return reject(StatusCode::BAD_REQUEST, &message);
+        }
+        result => result?,
     };
-    Ok((code, Json(resp)))
+    Ok(match resp.status {
+        RequestStatus::Processing | RequestStatus::PendingApproval => (
+            StatusCode::ACCEPTED,
+            [
+                (header::LOCATION, format!("requests/{}", resp.id)),
+                (header::RETRY_AFTER, "10".to_string()),
+            ],
+            Json(resp),
+        )
+            .into_response(),
+        RequestStatus::Answered | RequestStatus::Denied => Json(resp).into_response(),
+    })
 }
 
-pub async fn ask_as(
+pub(crate) async fn ask_as(
     state: &Arc<AppState>,
     client_name: &str,
-    question: &str,
-    purpose: Option<&str>,
+    request: AskRequest,
     respond_async: bool,
 ) -> Result<AskResponse, ApiError> {
     let cfg = &state.config;
-    let Some(client) = cfg.clients.iter().find(|c| c.name == client_name) else {
-        return Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized".to_string(),
-        ));
-    };
-    let question = question.trim();
-    if question.is_empty() || question.chars().count() > MAX_QUESTION_CHARS {
+    let permissions = state.ask_permissions(client_name)?;
+    let question = request.question.trim();
+    if question.is_empty() || request.question.chars().count() > MAX_QUESTION_CHARS {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             format!("question must be 1..={MAX_QUESTION_CHARS} characters"),
         ));
     }
-    let purpose = purpose.map(str::trim);
-    if purpose.is_some_and(|p| p.is_empty() || p.chars().count() > MAX_PURPOSE_CHARS) {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("purpose must be 1..={MAX_PURPOSE_CHARS} characters"),
-        ));
-    }
-
-    let permissions = cfg
-        .permissions
-        .get(&client.name)
-        .filter(|_| state.policy.may_ask(&client.name))
-        .ok_or_else(|| ApiError(StatusCode::FORBIDDEN, "forbidden".to_string()))?;
+    let purpose = request.purpose.as_deref().filter(|p| !p.trim().is_empty());
 
     let store = &state.store;
     let id = Uuid::now_v7().to_string();
     if !store
-        .reserve_request(&id, &client.name, permissions.questions)
+        .reserve_request(&id, client_name, permissions.questions)
         .map_err(|_| ApiError::internal())?
     {
         let mut message = "quota exceeded".to_string();
         if !permissions.more_questions.is_empty() {
             let approval =
-                approvals::new_approval(cfg, None, &client.name, ApprovalKind::Quota, "quota");
+                approvals::new_approval(cfg, None, client_name, ApprovalKind::Quota, "quota");
             if store
                 .request_quota(&approval)
                 .map_err(|_| ApiError::internal())?
@@ -277,7 +351,7 @@ pub async fn ask_as(
             reason: None,
         };
         let state = state.clone();
-        let client = client.name.clone();
+        let client = client_name.to_owned();
         let question = question.to_owned();
         let purpose = purpose.map(str::to_owned);
         tokio::spawn(async move {
@@ -296,7 +370,7 @@ pub async fn ask_as(
         });
         return Ok(response);
     }
-    run_request(state, id, &client.name, question, purpose)
+    run_request(state, id, client_name, question, purpose)
         .await
         .map_err(|_| ApiError::internal())
 }
@@ -431,9 +505,19 @@ async fn get_request(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<AskResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let client = authenticate(&headers, &state.config.clients)?;
-    request_as(&state, &client.name, &id).map(Json)
+    let resp = request_as(&state, &client.name, &id)?;
+    let mut response = ([(header::CACHE_CONTROL, "no-store")], Json(&resp)).into_response();
+    if matches!(
+        resp.status,
+        RequestStatus::Processing | RequestStatus::PendingApproval
+    ) {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
+    }
+    Ok(response)
 }
 
 pub fn request_as(state: &AppState, client: &str, id: &str) -> Result<AskResponse, ApiError> {
@@ -566,7 +650,6 @@ fn find_client<'a>(raw: &str, clients: &'a [ClientConfig]) -> Option<&'a ClientC
 
 fn key_matches(raw: &str, expected_sha256_hex: &str) -> bool {
     let digest = Sha256::digest(raw.as_bytes());
-    hex::decode(expected_sha256_hex).is_ok_and(|expected| {
-        expected.len() == 32 && bool::from(digest.as_slice().ct_eq(&expected))
-    })
+    parse_sha256(expected_sha256_hex)
+        .is_ok_and(|expected| bool::from(digest.as_slice().ct_eq(&expected)))
 }

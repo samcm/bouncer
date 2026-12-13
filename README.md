@@ -28,7 +28,7 @@ bouncer connector login --config bouncer.yaml docs   # MCP connectors that use O
 bouncer serve --config bouncer.yaml
 ```
 
-Clients call `POST /v1/ask` with `x-api-key`, or the `ask` tool on the MCP endpoint at `/mcp`. Held requests answer `202` and are decided by the configured approver, `POST /v1/approvals/{id}`, or the CLI:
+Give each client its own `x-api-key`. Use `GET /v1/ask` to discover how to submit a question and check its status, or connect an MCP client to `/mcp`. The configured approver or the CLI can decide held requests:
 
 ```sh
 bouncer approvals list --config bouncer.yaml

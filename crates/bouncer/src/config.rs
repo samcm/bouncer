@@ -534,6 +534,7 @@ impl Config {
         }
 
         let mut client_names = BTreeSet::new();
+        let mut client_keys = BTreeSet::new();
         for client in &self.clients {
             if client.name.trim().is_empty() {
                 bail!("client name must be non-empty");
@@ -541,8 +542,17 @@ impl Config {
             if !client_names.insert(client.name.as_str()) {
                 bail!("duplicate client name '{}'", client.name);
             }
-            validate_sha256_hex(&client.api_key_sha256)
+            let key = parse_sha256(&client.api_key_sha256)
                 .with_context(|| format!("client '{}' api_key_sha256", client.name))?;
+            if !client_keys.insert(key) {
+                bail!("client '{}' must have its own API key", client.name);
+            }
+        }
+        if let Some(hash) = &self.approvals.decision_key_sha256 {
+            let key = parse_sha256(hash).context("approvals.decision_key_sha256")?;
+            if client_keys.contains(&key) {
+                bail!("the approval key must be distinct from all client keys");
+            }
         }
         for (name, permissions) in &self.permissions {
             if !client_names.contains(name.as_str()) {
@@ -704,9 +714,6 @@ impl Config {
         if approvals.expires_secs == 0 || approvals.poll_secs == 0 {
             bail!("approvals expires_secs and poll_secs must be positive");
         }
-        if let Some(hash) = &approvals.decision_key_sha256 {
-            validate_sha256_hex(hash).context("approvals.decision_key_sha256")?;
-        }
         match &approvals.approver {
             ApproverConfig::None => {}
             ApproverConfig::Webhook {
@@ -829,12 +836,10 @@ fn auth_uses_broker(auth: &AuthConfig) -> bool {
     )
 }
 
-fn validate_sha256_hex(raw: &str) -> anyhow::Result<()> {
-    let decoded = hex::decode(raw).context("is not valid hex")?;
-    if decoded.len() != 32 {
-        bail!("must be 64 hex chars");
-    }
-    Ok(())
+pub(crate) fn parse_sha256(raw: &str) -> anyhow::Result<[u8; 32]> {
+    let mut digest = [0; 32];
+    hex::decode_to_slice(raw, &mut digest).context("must be 64 hex chars")?;
+    Ok(digest)
 }
 
 fn validate_http_url(raw: &str, label: &str) -> anyhow::Result<url::Url> {
@@ -1096,13 +1101,26 @@ permissions:
     }
 
     #[test]
+    fn clients_and_approver_need_distinct_keys() {
+        let mut cfg = Config::from_yaml(valid_yaml()).unwrap();
+        let mut other = cfg.clients[0].clone();
+        other.name = "other".into();
+        other.api_key_sha256.make_ascii_uppercase();
+        cfg.clients.push(other);
+        assert!(cfg.validate().is_err());
+        cfg.approvals.decision_key_sha256 = Some(cfg.clients.pop().unwrap().api_key_sha256);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
     fn webhook_approver_requires_decision_key() {
         let webhook =
             "approvals:\n  via:\n    type: webhook\n    url: https://approve.example/hook\n";
         assert!(with(webhook).is_err());
         assert!(
             with(&format!(
-                "{webhook}  decision_key_sha256: \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"\n"
+                "{webhook}  decision_key_sha256: \"{}\"\n",
+                "ab".repeat(32)
             ))
             .is_ok()
         );

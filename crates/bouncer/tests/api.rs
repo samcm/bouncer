@@ -44,6 +44,10 @@ async fn rejects_unauthenticated_and_enforces_permissions_quota_and_isolation() 
         ask(&h.app, KEY_B, "Paired but not permitted?").await.0,
         StatusCode::FORBIDDEN
     );
+    assert_eq!(
+        send(&h.app, "GET", "/v1/ask", Some(KEY_B), None).await.0,
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(h.model.answer_calls(), 0);
 
     let (status, resp) = ask(&h.app, KEY_A, "Order status?").await;
@@ -147,19 +151,10 @@ async fn approve_after_run_releases_the_held_answer_only_after_approval() {
         &[("hook_token", "hook-secret")],
     );
 
-    let long_purpose = "x".repeat(201);
-    let (status, _) = ask_body(
-        &h.app,
-        KEY_A,
-        json!({"question": "When is my dentist visit?", "purpose": long_purpose}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
     let (status, resp) = ask_body(
         &h.app,
         KEY_A,
-        json!({"question": "When is my dentist visit?", "purpose": "Booking a reminder"}),
+        json!({"question": "When is my dentist visit?", "purpose": "  \n "}),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -178,7 +173,7 @@ async fn approve_after_run_releases_the_held_answer_only_after_approval() {
     assert_eq!(ticket["revision"], 1);
     assert_eq!(ticket["answer"], "Your dentist visit is Tuesday at 3pm");
     assert_eq!(ticket["question"], "When is my dentist visit?");
-    assert_eq!(ticket["purpose"], "Booking a reminder");
+    assert!(ticket.get("purpose").is_none());
     assert_eq!(choice_ids(&ticket["choices"]), ["send_once", "deny"]);
     assert_eq!(
         ticket["choices"][0]["effect"],
@@ -276,6 +271,67 @@ async fn denied_hold_answers_dunno() {
 }
 
 #[tokio::test]
+async fn clients_discover_their_own_contract_and_correct_input_before_spending_quota() {
+    let h = harness(
+        "permissions:\n  client_a: {questions: 1/2h, review: always}\n  client_b: {questions: 7/1h, review: never}\napprovals:\n  expires: 7m\n",
+        StubModel::answering("Tuesday"),
+        &[],
+    );
+    let endpoint = "/v1/ask";
+    assert_eq!(
+        send(&h.app, "GET", endpoint, None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let get = async |key| {
+        let (status, bytes) = send(&h.app, "GET", endpoint, Some(key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let contract = get(KEY_A).await;
+    assert_eq!(contract["method"], "POST");
+    assert_eq!(
+        contract["quota"],
+        json!({"questions":1,"window_seconds":7200})
+    );
+    assert_eq!(contract["review"], "always");
+    assert_eq!(contract["approval_timeout_seconds"], 420);
+    assert!(!contract.to_string().contains("client_b"));
+    assert_eq!(get(KEY_B).await["quota"]["questions"], 7);
+    let schema = &contract["inputSchema"];
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["required"], json!(["question"]));
+    let max = schema["properties"]["question"]["maxLength"]
+        .as_u64()
+        .unwrap() as usize;
+    assert_eq!(max, 500);
+    for body in [
+        json!(["Private question?", "private data"]),
+        json!({"question": "  "}),
+        json!({"question": "é".repeat(max + 1)}),
+        json!({"question": "Private question?", "purpose": ["private data"]}),
+        json!({"question": "Private question?", "private data": true}),
+        json!({"purpose":"private data"}),
+    ] {
+        let (status, bytes) = send(&h.app, "POST", endpoint, Some(KEY_A), Some(body)).await;
+        assert!(status.is_client_error());
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["accepted"], false);
+        assert_eq!(&error["inputSchema"], schema);
+        assert!(!error.to_string().contains("private data"));
+    }
+    assert_eq!(h.model.answer_calls(), 0);
+    assert_eq!(
+        ask(&h.app, KEY_A, &"é".repeat(max)).await.0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        ask(&h.app, KEY_A, "More?").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
 async fn async_questions_can_be_polled_and_use_quota_while_the_lookup_is_in_flight() {
     let started = Arc::new(tokio::sync::Notify::new());
     let unblock = Arc::new(tokio::sync::Notify::new());
@@ -303,25 +359,60 @@ async fn async_questions_can_be_polled_and_use_quota_while_the_lookup_is_in_flig
     let api = spawn_server(h.app.clone()).await;
     let within = std::time::Duration::from_secs(3);
     let http = reqwest::Client::new();
-    let submit = |question| {
-        http.post(format!("{api}/v1/ask"))
+    let endpoint = format!("{api}/v1/ask");
+    let (_, bytes) = send(&h.app, "GET", "/v1/ask", Some(KEY_A), None).await;
+    let contract: Value = serde_json::from_slice(&bytes).unwrap();
+    let submit_request = || {
+        let mut req = http
+            .post(&endpoint)
             .header("x-api-key", KEY_A)
-            .header("Prefer", "respond-async")
-            .timeout(within)
+            .timeout(within);
+        for (key, value) in contract["headers"].as_object().unwrap() {
+            req = req.header(key, value.as_str().unwrap());
+        }
+        req
+    };
+    let limit = contract["max_body_bytes"].as_u64().unwrap() as usize;
+    for (body, status) in [
+        (
+            r#"{"question":"First?","question":"Second?"}"#.to_owned(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ("{".to_owned(), StatusCode::BAD_REQUEST),
+        (" ".repeat(limit + 1), StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let resp = submit_request().body(body).send().await.unwrap();
+        assert_eq!(resp.status(), status);
+        assert_eq!(resp.json::<Value>().await.unwrap()["accepted"], false);
+    }
+    let submit = |question| {
+        submit_request()
             .json(&json!({"question":question, "purpose":"Status update"}))
             .send()
     };
     assert_eq!(submit("").await.unwrap().status(), StatusCode::BAD_REQUEST);
     let first = submit("First?").await.unwrap();
     assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let location = contract["poll"]["url_from_header"].as_str().unwrap();
+    let delay = contract["poll"]["delay_seconds_from_header"]
+        .as_str()
+        .unwrap();
+    let poll = first
+        .url()
+        .join(first.headers()[location].to_str().unwrap())
+        .unwrap();
+    let wait_secs: u32 = first.headers()[delay].to_str().unwrap().parse().unwrap();
+    assert!(wait_secs > 0);
     let body: Value = first.json().await.unwrap();
     let id = body["id"].as_str().unwrap();
     assert_eq!(body, json!({"id":id, "status":"processing"}));
     tokio::time::timeout(within, started.notified())
         .await
         .unwrap();
-    let pending = get_request(&h.app, KEY_A, id).await;
-    assert_eq!(serde_json::to_value(pending).unwrap(), body);
+    let check = || http.get(poll.clone()).header("x-api-key", KEY_A).send();
+    let pending = check().await.unwrap();
+    assert!(pending.headers().contains_key("retry-after"));
+    assert_eq!(pending.json::<Value>().await.unwrap(), body);
     assert_eq!(
         send(
             &h.app,
@@ -341,6 +432,16 @@ async fn async_questions_can_be_polled_and_use_quota_while_the_lookup_is_in_flig
     unblock.notify_one();
     let held = wait_for_status(&h.app, KEY_A, id, RequestStatus::PendingApproval).await;
     assert_eq!(held.answer, None);
+    let waiting = check().await.unwrap();
+    assert!(waiting.headers().contains_key("retry-after"));
+    assert!(
+        waiting
+            .json::<Value>()
+            .await
+            .unwrap()
+            .get("answer")
+            .is_none()
+    );
     tick(&h.state).await.unwrap();
     let approval = h.state.store.pending_approvals().unwrap().remove(0);
     let ticket = approvals::ticket(&h.state.config, &h.state.store, &approval).unwrap();
@@ -354,10 +455,9 @@ async fn async_questions_can_be_polled_and_use_quota_while_the_lookup_is_in_flig
     .unwrap()
     .unwrap();
     tick(&h.state).await.unwrap();
-    assert_eq!(
-        get_request(&h.app, KEY_A, id).await.answer.as_deref(),
-        Some("done")
-    );
+    let done = check().await.unwrap();
+    assert!(!done.headers().contains_key("retry-after"));
+    assert_eq!(done.json::<Value>().await.unwrap()["answer"], "done");
 }
 
 #[tokio::test]
@@ -719,10 +819,14 @@ async fn everything_receives_a_private_disclosure_and_previews_settle_by_revisio
         standing.clone(),
     );
 
+    let purpose = format!(
+        "  {} Only to arrange pickup.\n",
+        "Flight changed. ".repeat(20)
+    );
     let (status, resp) = ask_body(
         &h.app,
         KEY_A,
-        json!({"question": "What time do I land, and at which terminal?", "purpose": "Arranging airport pickup"}),
+        json!({"question": "What time do I land, and at which terminal?", "purpose": purpose}),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -737,7 +841,7 @@ async fn everything_receives_a_private_disclosure_and_previews_settle_by_revisio
     assert_eq!(d["id"], json!(approval_id));
     assert_eq!(d["revision"], 1);
     assert_eq!(d["recipient"], "client_a");
-    assert_eq!(d["purpose"], "Arranging airport pickup");
+    assert_eq!(d["purpose"], purpose);
     assert_eq!(d["question"], "What time do I land, and at which terminal?");
     assert_eq!(d["answer"], "6:40 pm, Terminal 2. Ref [secret]");
     assert_eq!(d["reason"], "The consent check flagged the answer.");

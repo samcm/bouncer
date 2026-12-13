@@ -328,26 +328,56 @@ async fn mcp_facade_answers_authenticated_clients() {
         StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp")).auth_header(KEY_B),
     );
     let client = ().serve(transport).await.expect("connect to facade");
-    let tools: Vec<String> = client
-        .list_all_tools()
-        .await
-        .expect("tools")
-        .into_iter()
-        .map(|t| t.name.to_string())
-        .collect();
-    assert_eq!(tools, ["ask", "get_request"]);
+    let tools = client.list_all_tools().await.expect("tools");
+    assert_eq!(
+        tools.iter().map(|t| t.name.as_ref()).collect::<Vec<_>>(),
+        ["ask", "get_request"]
+    );
+    let (_, bytes) = send(&h.app, "GET", "/v1/ask", Some(KEY_B), None).await;
+    let contract: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json!(*tools[0].input_schema), contract["inputSchema"]);
+    for tool in &tools {
+        let schema = tool.output_schema.as_deref().unwrap();
+        assert_eq!(json!(schema), contract["outputSchema"]);
+    }
+
+    let mut invalid = CallToolRequestParams::new("ask");
+    invalid.arguments = Some(
+        json!({"question":"Status?", "extra":true})
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    let error = client.call_tool(invalid).await.unwrap();
+    assert_eq!(error.is_error, Some(true));
+    assert_eq!(
+        error.structured_content.as_ref().unwrap()["inputSchema"],
+        contract["inputSchema"]
+    );
 
     let mut params = CallToolRequestParams::new("ask");
-    params.arguments = Some(json!({"question": "Status?"}).as_object().cloned().unwrap());
+    params.arguments = Some(
+        json!({"question": "Status?", "purpose": "é".repeat(300)})
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
     let result = client.call_tool(params).await.expect("ask");
     let ContentBlock::Text(text) = &result.content[0] else {
         panic!("text reply");
     };
     let answer: Value = serde_json::from_str(&text.text).expect("json reply");
+    assert_eq!(result.structured_content.as_ref(), Some(&answer));
     assert_eq!(answer["status"], "answered");
     assert_eq!(answer["answer"], "All good");
 
     let id = answer["id"].as_str().unwrap();
+    let mut get = CallToolRequestParams::new("get_request");
+    get.arguments = Some(json!({"id":id}).as_object().cloned().unwrap());
+    assert_eq!(
+        client.call_tool(get).await.unwrap().structured_content,
+        Some(answer.clone())
+    );
     assert_eq!(
         get_request(&h.app, KEY_B, id).await.answer.as_deref(),
         Some("All good")
@@ -373,6 +403,8 @@ async fn mcp_facade_answers_authenticated_clients() {
         ))
         .await
         .expect("paired clients connect");
+    let tools = unpermitted.list_all_tools().await.unwrap();
+    assert!(!tools.iter().any(|tool| tool.name == "ask"));
     let mut params = CallToolRequestParams::new("ask");
     params.arguments = Some(json!({"question": "Status?"}).as_object().cloned().unwrap());
     let result = unpermitted.call_tool(params).await.expect("ask");

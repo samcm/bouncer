@@ -5,6 +5,7 @@ use super::{
 };
 use crate::config::SecretRef;
 use crate::secrets::Secrets;
+use crate::server::MAX_QUESTION_CHARS;
 use crate::store::ApprovalKind;
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
@@ -18,9 +19,7 @@ use time::format_description::well_known::Rfc3339;
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
-const MAX_QUESTION_CHARS: usize = 500;
 const MAX_ANSWER_CHARS: usize = 2000;
-const MAX_PURPOSE_CHARS: usize = 200;
 const MAX_REASON_CHARS: usize = 200;
 const MAX_SOURCES: usize = 16;
 const DETAIL_MAX: usize = 160;
@@ -146,9 +145,6 @@ fn disclosure_body(ticket: &Ticket) -> anyhow::Result<Value> {
     fits(question, MAX_QUESTION_CHARS, "question")?;
     fits(answer, MAX_ANSWER_CHARS, "answer")?;
     fits(&ticket.client, MAX_LABEL_CHARS, "recipient")?;
-    if let Some(purpose) = &ticket.purpose {
-        fits(purpose, MAX_PURPOSE_CHARS, "purpose")?;
-    }
     let reason = reason_text(&ticket.reason);
     fits(&reason, MAX_REASON_CHARS, "reason")?;
     ensure!(ticket.sources.len() <= MAX_SOURCES, "too many sources");

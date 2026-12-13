@@ -3,6 +3,7 @@ use crate::config::Rate;
 use crate::permissions::Proof;
 use anyhow::{Context, bail};
 use bouncer_guard::RedactKind;
+use rmcp::schemars::{self, JsonSchema};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -12,8 +13,9 @@ use time::OffsetDateTime;
 
 const SCHEMA_VERSION: i64 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum RequestStatus {
     Processing,
     Answered,
