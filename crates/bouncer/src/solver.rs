@@ -3,7 +3,7 @@ use crate::model::{ChatMessage, ModelClient, SolverAnswer, ToolSpec};
 use crate::permissions::{Claim, Disclosure};
 use crate::pipeline::{Audit, Deps, FALLBACK_ANSWER};
 use bouncer_guard::{PrescreenConfig, PrescreenDecision, prescreen};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Instant;
 
 const WITHHELD: &str = "[withheld: this item failed the injection pre-screen]";
@@ -126,21 +126,28 @@ pub async fn solve(
                     Ok(text) => ("ok", text),
                     Err(err) => ("error", format!("error: {err}")),
                 };
-                let screened = prescreen(&body, &item_screen);
+                let mut evidence = vec![body];
+                if evidence[0].contains('\\')
+                    && let Ok(value) = serde_json::from_str(&evidence[0])
+                {
+                    collect_strings(value, &mut evidence);
+                }
+                let screened = prescreen(&evidence.join("\n"), &item_screen);
                 let content = if screened.decision == PrescreenDecision::Quarantine {
                     let rule = screened.matched_rules.first().map(|r| format!("{r:?}"));
                     audit.push(&stage, "quarantined", rule, Some(started));
-                    WITHHELD.to_string()
+                    frame(WITHHELD)
                 } else {
                     audit.push(&stage, outcome, None, Some(started));
+                    let framed = frame(&evidence[0]);
                     if outcome == "ok" {
-                        sources.push(body.clone());
+                        sources.extend(evidence);
                     }
-                    body
+                    framed
                 };
                 messages.push(ChatMessage::Tool {
                     call_id: call.id,
-                    content: frame(&content),
+                    content,
                 });
             }
             if exhausted {
@@ -207,6 +214,15 @@ fn rules(cfg: &SolverConfig, canary_token: &str) -> String {
         rules.push_str(extra);
     }
     rules
+}
+
+fn collect_strings(value: Value, evidence: &mut Vec<String>) {
+    match value {
+        Value::String(text) => evidence.push(text),
+        Value::Array(items) => items.into_iter().for_each(|v| collect_strings(v, evidence)),
+        Value::Object(map) => map.into_values().for_each(|v| collect_strings(v, evidence)),
+        _ => {}
+    }
 }
 
 fn frame(content: &str) -> String {

@@ -39,6 +39,13 @@ async fn notes_api(hits: Hits) -> String {
                     }
                     match uri.path() {
                         "/api/notes/1" => NOTE.into_response(),
+                        "/api/notes/json" => r#"{"notes":[
+                            {"body":"Table at Br\u00fbl\u00e9"},
+                            {"body":"Tuesday\nbetween 1 and 3"},
+                            {"body":"Tier: \"Gold Flex\""},
+                            {"body":"literal\\nbackslash"}
+                        ]}"#
+                        .into_response(),
                         "/api/notes/evil" => INJECTION.into_response(),
                         "/api/notes/big" => "x".repeat(100_000).into_response(),
                         "/api/notes/hop" => Redirect::temporary("/api/admin").into_response(),
@@ -126,6 +133,27 @@ async fn http_connector_answers_from_fenced_paths_and_verifies_quotes() {
         "fenced paths reached the server: {hits:?}"
     );
     assert_eq!(hits.iter().filter(|h| *h == "/api/notes/1").count(), 1);
+}
+
+#[tokio::test]
+async fn json_quotes_match_one_decoded_value_at_a_time() {
+    let base = notes_api(Hits::default()).await;
+    let sections = format!("{DEFAULT_PERMISSIONS}{}", http_connector(&base));
+    for (quote, expected) in [
+        ("Table at Brûlé", RequestStatus::Answered),
+        ("Tuesday between 1 and 3", RequestStatus::Answered),
+        ("Tier: \"Gold Flex\"", RequestStatus::Answered),
+        ("Brûlé Tuesday", RequestStatus::Denied),
+        ("literal backslash", RequestStatus::Denied),
+        ("Tuesday between 1 and 4", RequestStatus::Denied),
+    ] {
+        let mut model = StubModel::answering("Tuesday");
+        model.quotes = vec![quote.to_string()];
+        model.tool_plan = plan(&[("notes__request", json!({"path":"/notes/json"}))]);
+        let h = harness(&sections, model, &[("notes_token", "notes-token")]);
+        let (_, response) = ask(&h.app, KEY_A, "What day?").await;
+        assert_eq!(response.status, expected, "{quote}: {response:?}");
+    }
 }
 
 #[tokio::test]
