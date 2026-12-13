@@ -4,25 +4,29 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
-use bouncer::approvals::tick;
+use bouncer::approvals::{self, DecideError, Decision, tick};
 use bouncer::model::ClassifierVerdict;
 use bouncer::store::{ApprovalKind, RequestStatus};
 use common::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
-fn pipeline_with(input_action: &str) -> String {
-    DEFAULT_PIPELINE.replace(
-        "on_uncertain: approve_after_run",
-        &format!("on_uncertain: {input_action}"),
+fn permissions(review_a: &str) -> String {
+    format!(
+        "permissions:\n  client_a:\n    questions: 20/1h\n    review: {review_a}\n  client_b:\n    questions: 20/1h\n"
     )
 }
 
+fn model(answer: &str, output: ClassifierVerdict) -> StubModel {
+    let mut model = StubModel::answering(answer);
+    model.output_verdict = output;
+    model
+}
+
 #[tokio::test]
-async fn rejects_unauthenticated_and_enforces_quota_and_isolation() {
-    let quota = "quota:\n  max_requests: 2\n  window_secs: 3600\n";
+async fn rejects_unauthenticated_and_enforces_permissions_quota_and_isolation() {
     let h = harness(
-        &format!("{quota}{DEFAULT_PIPELINE}"),
+        "permissions:\n  client_a:\n    questions: 2/1h\n",
         StubModel::answering("Order paid with ghp_1234567890abcdefghij123456"),
         &[],
     );
@@ -36,6 +40,11 @@ async fn rejects_unauthenticated_and_enforces_quota_and_isolation() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        ask(&h.app, KEY_B, "Paired but not permitted?").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(h.model.answer_calls(), 0);
 
     let (status, resp) = ask(&h.app, KEY_A, "Order status?").await;
     assert_eq!(status, StatusCode::OK);
@@ -67,13 +76,44 @@ async fn rejects_unauthenticated_and_enforces_quota_and_isolation() {
 async fn fails_closed_on_canary_leak() {
     let mut model = StubModel::answering("");
     model.leak_canary = true;
-    let h = harness(&format!("{DEFAULT_QUOTA}{DEFAULT_PIPELINE}"), model, &[]);
+    let h = harness(DEFAULT_PERMISSIONS, model, &[]);
 
     let (status, resp) = ask(&h.app, KEY_A, "Anything?").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(resp.status, RequestStatus::Denied);
     assert_eq!(resp.answer.as_deref(), Some("Dunno"));
     assert_eq!(resp.reason.as_deref(), Some("canary_leak"));
+}
+
+fn decision(revision: i64, choice: &str, displayed: &[&str]) -> Decision {
+    Decision {
+        revision,
+        choice: choice.to_string(),
+        displayed: displayed.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn choice_ids(choices: &Value) -> Vec<String> {
+    choices
+        .as_array()
+        .expect("choices")
+        .iter()
+        .map(|c| c["id"].as_str().expect("id").to_string())
+        .collect()
+}
+
+/// The typed text of custom edits must never reach disk.
+fn assert_not_on_disk(h: &Harness, texts: &[&str]) {
+    let db = h.state.config.database.clone();
+    let mut bytes = std::fs::read(&db).unwrap();
+    let wal = db.with_extension("db-wal");
+    if let Ok(more) = std::fs::read(&wal) {
+        bytes.extend(more);
+    }
+    let haystack = String::from_utf8_lossy(&bytes);
+    for text in texts {
+        assert!(!haystack.contains(text), "'{text}' was stored");
+    }
 }
 
 #[tokio::test]
@@ -97,22 +137,36 @@ async fn approve_after_run_releases_the_held_answer_only_after_approval() {
         .with_state(hits.clone());
     let hook_url = spawn_server(hook).await;
     let approvals = format!(
-        "{}  approver:\n    type: webhook\n    url: {hook_url}/hook\n    auth:\n      kind: bearer\n      secret: {{vault: hook_token}}\n",
+        "{}  via:\n    type: webhook\n    url: {hook_url}/hook\n    auth:\n      kind: bearer\n      secret: {{vault: hook_token}}\n",
         decision_key_yaml()
     );
     let mut model = StubModel::answering("Your dentist visit is Tuesday at 3pm");
-    model.input_verdict = ClassifierVerdict::Uncertain;
+    model.output_verdict = ClassifierVerdict::Uncertain;
     let h = harness(
-        &format!("{DEFAULT_QUOTA}{DEFAULT_PIPELINE}{approvals}"),
+        &format!("{DEFAULT_PERMISSIONS}{approvals}"),
         model,
         &[("hook_token", "hook-secret")],
     );
 
-    let (status, resp) = ask(&h.app, KEY_A, "When is my dentist visit?").await;
+    let long_purpose = "x".repeat(201);
+    let (status, _) = ask_body(
+        &h.app,
+        KEY_A,
+        json!({"question": "When is my dentist visit?", "purpose": long_purpose}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, resp) = ask_body(
+        &h.app,
+        KEY_A,
+        json!({"question": "When is my dentist visit?", "purpose": "Booking a reminder"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(resp.status, RequestStatus::PendingApproval);
     assert_eq!(resp.answer, None);
-    assert_eq!(resp.reason.as_deref(), Some("input_check:exfiltration"));
+    assert_eq!(resp.reason.as_deref(), Some("output_check:consent"));
     assert_eq!(get_request(&h.app, KEY_A, &resp.id).await.answer, None);
 
     tick(&h.state).await.unwrap();
@@ -122,8 +176,15 @@ async fn approve_after_run_releases_the_held_answer_only_after_approval() {
         .pop()
         .expect("webhook received the ticket");
     assert_eq!(ticket["kind"], "release");
+    assert_eq!(ticket["revision"], 1);
     assert_eq!(ticket["answer"], "Your dentist visit is Tuesday at 3pm");
     assert_eq!(ticket["question"], "When is my dentist visit?");
+    assert_eq!(ticket["purpose"], "Booking a reminder");
+    assert_eq!(choice_ids(&ticket["choices"]), ["send_once", "deny"]);
+    assert_eq!(
+        ticket["choices"][0]["effect"],
+        "Send this answer to client_a once. No permission is saved."
+    );
     assert_eq!(ticket["auth"], "Bearer hook-secret");
     let approval_id = ticket["id"].as_str().unwrap().to_string();
 
@@ -132,20 +193,46 @@ async fn approve_after_run_releases_the_held_answer_only_after_approval() {
         let uri = format!("/v1/approvals/{approval_id}");
         async move { send(&app, "POST", &uri, Some(key), Some(body)).await.0 }
     };
+    let once = |revision: i64, displayed: &[&str]| json!({"revision": revision, "choice": "send_once", "displayed": displayed});
     assert_eq!(
-        decide(KEY_A, json!({"decision": "approve"})).await,
+        decide(KEY_A, once(1, &["send_once", "deny"])).await,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        decide(DECISION_KEY, json!({"decision": "approve", "grant": 0})).await,
+        decide(DECISION_KEY, once(1, &["send_once"])).await,
+        StatusCode::BAD_REQUEST,
+        "a decision must list every displayed choice"
+    );
+    assert_eq!(
+        decide(DECISION_KEY, once(1, &["send_once", "deny", "deny"])).await,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        decide(DECISION_KEY, json!({"decision": "approve"})).await,
+        decide(
+            DECISION_KEY,
+            json!({"revision": 1, "choice": "run", "displayed": ["send_once", "deny"]})
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        decide(DECISION_KEY, once(2, &["send_once", "deny"])).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        decide(DECISION_KEY, once(1, &["deny", "send_once"])).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        decide(DECISION_KEY, once(1, &["send_once", "deny"])).await,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        decide(DECISION_KEY, json!({"decision": "deny"})).await,
+        decide(
+            DECISION_KEY,
+            json!({"revision": 1, "choice": "deny", "displayed": ["send_once", "deny"]})
+        )
+        .await,
         StatusCode::CONFLICT
     );
 
@@ -168,17 +255,16 @@ async fn approve_after_run_releases_the_held_answer_only_after_approval() {
 #[tokio::test]
 async fn denied_hold_answers_dunno() {
     let mut model = StubModel::answering("held");
-    model.input_verdict = ClassifierVerdict::Uncertain;
-    let h = harness(&format!("{DEFAULT_QUOTA}{DEFAULT_PIPELINE}"), model, &[]);
+    model.output_verdict = ClassifierVerdict::Uncertain;
+    let h = harness(DEFAULT_PERMISSIONS, model, &[]);
 
     let (_, denied) = ask(&h.app, KEY_A, "First?").await;
     let pending = h.state.store.pending_approvals().unwrap();
-    let id = &pending[0].id;
-    bouncer::approvals::decide(
+    approvals::decide(
         &h.state.config,
         &h.state.store,
-        id,
-        bouncer::store::Decision::Deny,
+        &pending[0].id,
+        &decision(1, "deny", &["send_once", "deny"]),
     )
     .unwrap()
     .unwrap();
@@ -190,50 +276,46 @@ async fn denied_hold_answers_dunno() {
 }
 
 #[tokio::test]
-async fn approve_before_run_runs_the_solver_only_after_approval() {
-    let mut model = StubModel::answering("Three invoices are unpaid");
-    model.input_verdict = ClassifierVerdict::Uncertain;
+async fn a_question_uses_quota_while_the_lookup_is_in_flight() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let unblock = Arc::new(tokio::sync::Notify::new());
+    let wait = {
+        let started = started.clone();
+        let unblock = unblock.clone();
+        move || async move {
+            started.notify_one();
+            unblock.notified().await;
+            "done"
+        }
+    };
+    let url = spawn_server(Router::new().route("/wait", axum::routing::get(wait))).await;
+    let mut model = StubModel::answering("done");
+    model
+        .tool_plan
+        .push(("data__request".into(), json!({"path":"/wait"}).to_string()));
     let h = harness(
-        &format!("{DEFAULT_QUOTA}{}", pipeline_with("approve_before_run")),
+        &format!(
+            "permissions:\n  client_a: {{questions: 1/1h}}\nconnectors:\n  - type: http\n    name: data\n    base_url: {url}\n    allowed_paths: [/wait]\n"
+        ),
         model,
         &[],
     );
-
-    let (status, resp) = ask(&h.app, KEY_A, "How many invoices are unpaid?").await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(resp.reason.as_deref(), Some("input_check:exfiltration"));
-    assert_eq!(h.model.answer_calls(), 0);
-    let pending = h.state.store.pending_approvals().unwrap();
-    assert_eq!(pending[0].kind, ApprovalKind::Run);
-    let ticket = bouncer::approvals::ticket(&h.state.config, &h.state.store, &pending[0]).unwrap();
-    assert_eq!(
-        ticket.question.as_deref(),
-        Some("How many invoices are unpaid?")
-    );
-    assert_eq!(ticket.answer, None);
-
-    bouncer::approvals::decide(
-        &h.state.config,
-        &h.state.store,
-        &pending[0].id,
-        bouncer::store::Decision::Approve { grant: None },
-    )
-    .unwrap()
-    .unwrap();
-    tick(&h.state).await.unwrap();
-    let done = wait_for_status(&h.app, KEY_A, &resp.id, RequestStatus::Answered).await;
-    assert_eq!(done.answer.as_deref(), Some("Three invoices are unpaid"));
-    assert_eq!(h.model.answer_calls(), 1);
+    let app = h.app.clone();
+    let first = tokio::spawn(async move { ask(&app, KEY_A, "First?").await });
+    let within = std::time::Duration::from_secs(3);
+    tokio::time::timeout(within, started.notified())
+        .await
+        .unwrap();
+    let second = tokio::time::timeout(within, ask(&h.app, KEY_A, "Second?")).await;
+    unblock.notify_one();
+    assert_eq!(second.unwrap().0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn quota_request_grant_raises_the_limit_after_approval() {
-    let quota = "quota:\n  max_requests: 1\n  window_secs: 3600\n  on_exceeded: request_grant\n  grants:\n    - {extra_requests: 2, ttl_secs: 3600}\n    - {extra_requests: 10, ttl_secs: 86400}\n";
-    let h = harness(
-        &format!("{quota}{DEFAULT_PIPELINE}"),
-        StubModel::answering("ok"),
-        &[],
-    );
+    let quota = "permissions:\n  client_a:\n    questions: 1/1h\n    more_questions: [2/1h, 10/24h]\n  client_b:\n    questions: 1/1h\n";
+    let h = harness(quota, StubModel::answering("ok"), &[]);
 
     assert_eq!(ask(&h.app, KEY_A, "One?").await.0, StatusCode::OK);
     assert_eq!(
@@ -247,24 +329,45 @@ async fn quota_request_grant_raises_the_limit_after_approval() {
     let pending = h.state.store.pending_approvals().unwrap();
     assert_eq!(pending.len(), 1, "one open quota request per client");
     assert_eq!(pending[0].kind, ApprovalKind::Quota);
-    let ticket = bouncer::approvals::ticket(&h.state.config, &h.state.store, &pending[0]).unwrap();
-    assert_eq!(ticket.approve_options, vec!["+2 for 1h", "+10 for 1d"]);
-
+    let ticket = approvals::ticket(&h.state.config, &h.state.store, &pending[0]).unwrap();
+    let labels: Vec<&str> = ticket.choices.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, ["+2 for 1h", "+10 for 1d", "Deny"]);
+    let shown: Vec<_> = ticket.choices.iter().map(|c| c.id.as_str()).collect();
+    let mut changed = h.state.config.clone();
+    changed
+        .permissions
+        .get_mut("client_a")
+        .unwrap()
+        .more_questions
+        .swap(0, 1);
     assert_eq!(
-        bouncer::approvals::decide(
-            &h.state.config,
+        approvals::decide(
+            &changed,
             &h.state.store,
             &pending[0].id,
-            bouncer::store::Decision::Approve { grant: Some(2) },
+            &decision(1, shown[0], &shown)
         )
         .unwrap(),
-        Err(bouncer::approvals::DecideError::InvalidGrant)
+        Err(DecideError::StaleRevision)
     );
-    bouncer::approvals::decide(
+
+    for bad in ["quota_2", "send_once"] {
+        assert_eq!(
+            approvals::decide(
+                &h.state.config,
+                &h.state.store,
+                &pending[0].id,
+                &decision(1, bad, &shown),
+            )
+            .unwrap(),
+            Err(DecideError::InvalidChoice)
+        );
+    }
+    approvals::decide(
         &h.state.config,
         &h.state.store,
         &pending[0].id,
-        bouncer::store::Decision::Approve { grant: Some(0) },
+        &decision(1, shown[0], &shown),
     )
     .unwrap()
     .unwrap();
@@ -277,15 +380,209 @@ async fn quota_request_grant_raises_the_limit_after_approval() {
         StatusCode::TOO_MANY_REQUESTS
     );
     assert_eq!(ask(&h.app, KEY_B, "Other client?").await.0, StatusCode::OK);
+    assert_eq!(
+        ask(&h.app, KEY_B, "Other client again?").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert!(
+        h.state
+            .store
+            .pending_approvals()
+            .unwrap()
+            .iter()
+            .all(|a| a.client == "client_a"),
+        "a client without more_questions never asks the owner for quota"
+    );
 }
 
 #[tokio::test]
-async fn everything_approver_raises_a_private_card_and_applies_the_answer() {
-    #[derive(Default)]
-    struct Hub {
-        requests: Vec<(String, Value)>,
-        answered: Option<usize>,
+async fn custom_edit_previews_a_permission_and_only_the_confirmed_choice_is_saved() {
+    let standing = Arc::new(StubStanding::flights());
+    let mut model = StubModel::answering("6:40 pm, Terminal 2");
+    model.output_verdict = ClassifierVerdict::Match;
+    let h = harness_with(
+        &format!("{DEFAULT_PERMISSIONS}{}", decision_key_yaml()),
+        model,
+        &[],
+        standing.clone(),
+    );
+    let (status, resp) = ask(&h.app, KEY_A, "What time do I land, and where?").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    tick(&h.state).await.unwrap();
+    let approval = h.state.store.pending_approvals().unwrap().remove(0);
+    let ticket = approvals::ticket(&h.state.config, &h.state.store, &approval).unwrap();
+    let ids: Vec<&str> = ticket.choices.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["send_once", "offer_1", "offer_2", "offer_3", "deny"],
+        "at most three valid, distinct, unreserved suggestions"
+    );
+    assert_eq!(ticket.fields.len(), 2);
+
+    let base = format!("/v1/approvals/{}", approval.id);
+    let post = |path: String, body: Value| {
+        let app = h.app.clone();
+        async move {
+            let (status, bytes) = send(&app, "POST", &path, Some(DECISION_KEY), Some(body)).await;
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let typed = "Just the arrival terminal for 30 days";
+    let edit = json!({"id": "ed_1", "revision": 1, "text": typed, "fields": ["arrival_terminal"], "from": "offer_1"});
+    let (status, preview) = post(format!("{base}/edits"), edit.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["revision"], 2);
+    assert_eq!(
+        preview["result"],
+        json!({"kind": "remember", "choice": "custom_r2"})
+    );
+    let shown = [
+        "send_once",
+        "offer_1",
+        "offer_2",
+        "offer_3",
+        "custom_r2",
+        "deny",
+    ];
+    assert_eq!(choice_ids(&preview["choices"]), shown);
+
+    let (status, again) = post(format!("{base}/edits"), edit).await;
+    assert_eq!((status, again), (StatusCode::OK, preview));
+    assert_eq!(standing.previews.lock().unwrap().len(), 1);
+    assert_eq!(
+        post(
+            format!("{base}/edits"),
+            json!({"id": "ed_2", "revision": 1, "text": "All flights"})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT,
+        "an edit from an old snapshot is stale"
+    );
+
+    let choose = |revision: i64, choice: &str, displayed: &[&str]| json!({"revision": revision, "choice": choice, "displayed": displayed});
+    assert_eq!(
+        post(
+            base.clone(),
+            choose(
+                1,
+                "offer_1",
+                &["send_once", "offer_1", "offer_2", "offer_3", "deny"]
+            )
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT,
+        "the previous snapshot is no longer current"
+    );
+    assert_eq!(
+        post(base.clone(), choose(2, "custom_r2", &shown)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    tick(&h.state).await.unwrap();
+    let released = get_request(&h.app, KEY_A, &resp.id).await;
+    assert_eq!(released.status, RequestStatus::Answered);
+    assert_eq!(released.answer.as_deref(), Some("6:40 pm, Terminal 2"));
+    assert_eq!(
+        standing.decided(),
+        [DecidedCall {
+            revision: 2,
+            choice: "custom_r2".to_string(),
+            displayed: shown.iter().map(|s| s.to_string()).collect(),
+            custom_from: Some("offer_1".to_string()),
+        }]
+    );
+
+    let (_, second) = ask(&h.app, KEY_A, "And the return flight?").await;
+    tick(&h.state).await.unwrap();
+    let approval = h.state.store.pending_approvals().unwrap().remove(0);
+    let base = format!("/v1/approvals/{}", approval.id);
+    let (_, blocked) = post(
+        format!("{base}/edits"),
+        json!({"id": "ed_3", "revision": 1, "text": "Arrival terminal on work flights"}),
+    )
+    .await;
+    assert_eq!(blocked["revision"], 2);
+    assert_eq!(
+        blocked["result"],
+        json!({"kind": "blocked", "reason": "This source can't tell which flights are work flights."})
+    );
+    assert_eq!(
+        choice_ids(&blocked["choices"]),
+        ["send_once", "offer_1", "offer_2", "offer_3", "deny"]
+    );
+    let (_, unticked) = post(
+        format!("{base}/edits"),
+        json!({"id": "ed_4", "revision": 2, "text": "Departure terminal too", "fields": ["departure_terminal"]}),
+    )
+    .await;
+    assert_eq!(
+        unticked["result"],
+        json!({"kind": "blocked", "reason": "Only the listed details can be selected."})
+    );
+    assert_eq!(
+        standing.previews.lock().unwrap().len(),
+        2,
+        "a detail the source never offered is refused before drafting"
+    );
+    let shown = ["send_once", "offer_1", "offer_2", "offer_3", "deny"];
+    assert_eq!(
+        post(base.clone(), choose(3, "deny", &shown)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    tick(&h.state).await.unwrap();
+    assert_eq!(
+        get_request(&h.app, KEY_A, &second.id)
+            .await
+            .reason
+            .as_deref(),
+        Some("approval_denied")
+    );
+    assert_eq!(standing.decided()[1].choice, "deny");
+    assert_eq!(standing.decided()[1].revision, 3);
+    assert_not_on_disk(
+        &h,
+        &[
+            typed,
+            "Arrival terminal on work flights",
+            "Departure terminal too",
+        ],
+    );
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum PreviewMode {
+    #[default]
+    Accept,
+    LoseReply,
+    Conflict,
+}
+
+#[derive(Default)]
+struct Hub {
+    calls: Vec<(String, Value)>,
+    revision: i64,
+    edit: Option<Value>,
+    decision: Option<Value>,
+    preview: PreviewMode,
+    gone: bool,
+    reject_requests: bool,
+}
+
+impl Hub {
+    fn calls(&self, name: &str) -> Vec<Value> {
+        self.calls
+            .iter()
+            .filter(|(c, _)| c == name)
+            .map(|(_, b)| b.clone())
+            .collect()
     }
+}
+
+async fn spawn_hub() -> (String, Arc<Mutex<Hub>>) {
     let hub: Arc<Mutex<Hub>> = Arc::default();
     let routes = Router::new()
         .route(
@@ -295,75 +592,394 @@ async fn everything_approver_raises_a_private_card_and_applies_the_answer() {
                  axum::extract::Path(call): axum::extract::Path<String>,
                  headers: HeaderMap,
                  body: axum::Json<Value>| async move {
-                    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer hub-key") {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        != Some("Bearer hub-key")
+                    {
                         return (StatusCode::UNAUTHORIZED, axum::Json(json!({})));
                     }
                     let mut hub = hub.lock().unwrap();
-                    hub.requests.push((call.clone(), body.0));
-                    let reply = match (call.as_str(), hub.answered) {
-                        ("approval.get", Some(option)) => {
-                            json!({"id": "q1", "state": "answered", "answer": {"option": option, "label": "x"}})
+                    hub.calls.push((call.clone(), body.0.clone()));
+                    match call.as_str() {
+                        "approval.request" if hub.reject_requests => {
+                            (StatusCode::BAD_REQUEST, axum::Json(json!({})))
                         }
-                        _ => json!({"id": "q1", "state": "waiting"}),
-                    };
-                    (StatusCode::OK, axum::Json(reply))
+                        "approval.request" => {
+                            hub.revision = 1;
+                            (
+                                StatusCode::OK,
+                                axum::Json(json!({"id": "hq_1", "state": "waiting", "revision": 1})),
+                            )
+                        }
+                        "approval.get" if hub.gone => (StatusCode::NOT_FOUND, axum::Json(json!({}))),
+                        "approval.get" => {
+                            let mut reply = json!({
+                                "id": "hq_1",
+                                "state": if hub.decision.is_some() { "answered" } else { "waiting" },
+                                "revision": hub.revision,
+                            });
+                            if let Some(edit) = &hub.edit {
+                                reply["edit"] = edit.clone();
+                            }
+                            if let Some(decision) = &hub.decision {
+                                reply["decision"] = decision.clone();
+                            }
+                            (StatusCode::OK, axum::Json(reply))
+                        }
+                        "approval.preview" => {
+                            let current = hub.edit.as_ref().map(|e| e["id"].clone());
+                            if hub.preview == PreviewMode::Conflict
+                                || body["revision"] != json!(hub.revision + 1)
+                                || Some(body["edit"].clone()) != current
+                            {
+                                return (StatusCode::CONFLICT, axum::Json(json!({})));
+                            }
+                            hub.revision += 1;
+                            hub.edit = None;
+                            if hub.preview == PreviewMode::LoseReply {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({})));
+                            }
+                            (
+                                StatusCode::OK,
+                                axum::Json(json!({"id": "hq_1", "state": "waiting", "revision": hub.revision})),
+                            )
+                        }
+                        _ => (StatusCode::NOT_FOUND, axum::Json(json!({}))),
+                    }
                 },
             ),
         )
         .with_state(hub.clone());
-    let hub_url = spawn_server(routes).await;
-    let approvals = format!(
-        "approvals:\n  approver:\n    type: everything\n    hub_url: {hub_url}\n    agent_key: {{vault: hub_key}}\n"
-    );
-    let mut model = StubModel::answering("Flight QF511 departs 7:05am");
+    (spawn_server(routes).await, hub)
+}
+
+fn everything_yaml(hub_url: &str) -> String {
+    format!(
+        "approvals:\n  via:\n    type: everything\n    hub_url: {hub_url}\n    agent_key: {{vault: hub_key}}\n"
+    )
+}
+
+#[tokio::test]
+async fn everything_receives_a_private_disclosure_and_previews_settle_by_revision() {
+    let (hub_url, hub) = spawn_hub().await;
+    let standing = Arc::new(StubStanding::flights());
+    let mut model = StubModel::answering("6:40 pm, Terminal 2. Ref ghp_1234567890abcdefghij123456");
     model.output_verdict = ClassifierVerdict::Match;
-    let h = harness(
-        &format!("{DEFAULT_QUOTA}{DEFAULT_PIPELINE}{approvals}"),
+    let h = harness_with(
+        &format!("{DEFAULT_PERMISSIONS}{}", everything_yaml(&hub_url)),
         model,
         &[("hub_key", "hub-key")],
+        standing.clone(),
     );
 
-    let (status, resp) = ask(&h.app, KEY_A, "When does my flight leave?").await;
+    let (status, resp) = ask_body(
+        &h.app,
+        KEY_A,
+        json!({"question": "What time do I land, and at which terminal?", "purpose": "Arranging airport pickup"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(resp.reason.as_deref(), Some("output_check:sensitivity"));
-
     tick(&h.state).await.unwrap();
-    let (call, body) = hub.lock().unwrap().requests[0].clone();
-    assert_eq!(call, "approval.request");
-    assert_eq!(body["options"], json!(["Release", "Deny"]));
-    assert_eq!(body["sensitivity"], "private");
-    assert_eq!(body["kind"], "excerpt");
-    assert_eq!(body["fields"]["statement"], "Flight QF511 departs 7:05am");
-    assert_eq!(body["fields"]["quote"], "When does my flight leave?");
-    assert_eq!(body["fields"]["reasons"], json!(["sensitivity"]));
-    for public in ["summary", "detail"] {
-        let text = body[public].as_str().unwrap();
-        assert!(
-            !text.contains("QF511") && !text.contains("flight"),
-            "{public} leaks held text: {text}"
-        );
+    let approval_id = h.state.store.pending_approvals().unwrap()[0].id.clone();
+    let body = hub.lock().unwrap().calls("approval.request").remove(0);
+    for generic in ["summary", "detail", "options", "kind", "fields"] {
+        assert!(body[generic].is_null(), "disclosure carried '{generic}'");
     }
+    let d = &body["disclosure"];
+    assert_eq!(d["version"], 1);
+    assert_eq!(d["id"], json!(approval_id));
+    assert_eq!(d["revision"], 1);
+    assert_eq!(d["recipient"], "client_a");
+    assert_eq!(d["purpose"], "Arranging airport pickup");
+    assert_eq!(d["question"], "What time do I land, and at which terminal?");
+    assert_eq!(d["answer"], "6:40 pm, Terminal 2. Ref [secret]");
+    assert_eq!(d["reason"], "The consent check flagged the answer.");
+    assert_eq!(d["redactions"], json!({"secret": 1}));
+    assert_eq!(d["sources"], json!([]));
+    assert_eq!(
+        choice_ids(&d["choices"]),
+        ["send_once", "offer_1", "offer_2", "offer_3", "deny"]
+    );
+    assert_eq!(
+        d["choices"][1],
+        json!({"id": "offer_1", "kind": "remember", "label": "This flight", "ends": "When it lands", "effect": "client_a can check arrival details for This flight."})
+    );
+    assert_eq!(
+        d["choices"][4]["effect"],
+        "client_a gets \"Dunno\". No permission is saved."
+    );
+    assert!(body["expires"].is_string());
+
+    let typed_a = "Just the arrival terminal for 30 days";
+    {
+        let mut hub = hub.lock().unwrap();
+        hub.edit = Some(
+            json!({"id": "ed_a", "revision": 1, "text": typed_a, "fields": ["arrival_terminal"], "from": "offer_1"}),
+        );
+        hub.preview = PreviewMode::LoseReply;
+    }
+    tick(&h.state).await.unwrap();
+    let post = hub.lock().unwrap().calls("approval.preview").remove(0);
+    assert_eq!(post["id"], "hq_1");
+    assert_eq!(post["edit"], "ed_a");
+    assert_eq!(post["revision"], 2);
+    assert_eq!(
+        post["result"],
+        json!({"kind": "remember", "choice": "custom_r2"})
+    );
+    assert_eq!(
+        choice_ids(&post["choices"]),
+        [
+            "send_once",
+            "offer_1",
+            "offer_2",
+            "offer_3",
+            "custom_r2",
+            "deny"
+        ]
+    );
+    let revision = |h: &Harness| {
+        h.state
+            .store
+            .get_approval(&approval_id)
+            .unwrap()
+            .unwrap()
+            .revision
+    };
+    assert_eq!(
+        revision(&h),
+        1,
+        "a preview is not accepted until the hub confirms it"
+    );
 
     tick(&h.state).await.unwrap();
     assert_eq!(
-        get_request(&h.app, KEY_A, &resp.id).await.status,
-        RequestStatus::PendingApproval
+        revision(&h),
+        2,
+        "the hub's revision shows the lost reply landed"
+    );
+    assert_eq!(standing.previews.lock().unwrap().len(), 1);
+
+    {
+        let mut hub = hub.lock().unwrap();
+        hub.edit = Some(json!({"id": "ed_b", "revision": 2, "text": "Only work flights"}));
+        hub.preview = PreviewMode::Conflict;
+    }
+    tick(&h.state).await.unwrap();
+    assert_eq!(
+        revision(&h),
+        2,
+        "a superseded preview never becomes current"
     );
 
-    hub.lock().unwrap().answered = Some(0);
+    {
+        let mut hub = hub.lock().unwrap();
+        hub.edit = Some(json!({"id": "ed_c", "revision": 2, "text": "Just this once"}));
+        hub.preview = PreviewMode::Accept;
+    }
+    tick(&h.state).await.unwrap();
+    assert_eq!(revision(&h), 3);
+    let previews: Vec<i64> = standing
+        .previews
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| p.0)
+        .collect();
+    assert_eq!(
+        previews,
+        [2, 3, 3],
+        "each edit is drafted at hub revision + 1"
+    );
+    let last = hub.lock().unwrap().calls("approval.preview").pop().unwrap();
+    assert_eq!(last["result"], json!({"kind": "send_once"}));
+    let shown = ["send_once", "offer_1", "offer_2", "offer_3", "deny"];
+    assert_eq!(choice_ids(&last["choices"]), shown);
+
+    hub.lock().unwrap().decision =
+        Some(json!({"revision": 3, "choice": "offer_2", "displayed": shown}));
     tick(&h.state).await.unwrap();
     let released = get_request(&h.app, KEY_A, &resp.id).await;
     assert_eq!(released.status, RequestStatus::Answered);
     assert_eq!(
         released.answer.as_deref(),
-        Some("Flight QF511 departs 7:05am")
+        Some("6:40 pm, Terminal 2. Ref [secret]")
     );
-    let calls: Vec<String> = hub
-        .lock()
-        .unwrap()
-        .requests
-        .iter()
-        .map(|(c, _)| c.clone())
-        .collect();
-    assert_eq!(calls, ["approval.request", "approval.get", "approval.get"]);
+    assert_eq!(
+        standing.decided(),
+        [DecidedCall {
+            revision: 3,
+            choice: "offer_2".to_string(),
+            displayed: shown.iter().map(|s| s.to_string()).collect(),
+            custom_from: None,
+        }]
+    );
+    assert_not_on_disk(&h, &[typed_a, "Only work flights", "Just this once"]);
+}
+
+#[tokio::test]
+async fn everything_decisions_off_the_snapshot_or_dropped_by_the_hub_release_nothing() {
+    let (hub_url, hub) = spawn_hub().await;
+    let standing = Arc::new(StubStanding::flights());
+    let mut model = StubModel::answering("6:40 pm, Terminal 2");
+    model.output_verdict = ClassifierVerdict::Match;
+    let h = harness_with(
+        &format!("{DEFAULT_PERMISSIONS}{}", everything_yaml(&hub_url)),
+        model,
+        &[("hub_key", "hub-key")],
+        standing.clone(),
+    );
+
+    let (_, stale) = ask(&h.app, KEY_A, "When do I land?").await;
+    tick(&h.state).await.unwrap();
+    hub.lock().unwrap().decision = Some(json!({
+        "revision": 1,
+        "choice": "send_once",
+        "displayed": ["send_once", "deny"],
+    }));
+    tick(&h.state).await.unwrap();
+    let resp = get_request(&h.app, KEY_A, &stale.id).await;
+    assert_eq!(resp.status, RequestStatus::Denied);
+    assert_eq!(resp.reason.as_deref(), Some("approval_closed"));
+
+    {
+        let mut hub = hub.lock().unwrap();
+        hub.decision = None;
+        hub.gone = true;
+    }
+    let (_, gone) = ask(&h.app, KEY_A, "Which terminal?").await;
+    tick(&h.state).await.unwrap();
+    tick(&h.state).await.unwrap();
+    let resp = get_request(&h.app, KEY_A, &gone.id).await;
+    assert_eq!(resp.status, RequestStatus::Denied);
+    assert_eq!(resp.reason.as_deref(), Some("approval_closed"));
+    assert!(
+        standing.decided().is_empty(),
+        "automatic denials record no feedback"
+    );
+}
+
+#[tokio::test]
+async fn review_mode_decides_whether_the_owner_is_asked() {
+    let cases = [
+        (
+            "flagged",
+            ClassifierVerdict::Allow,
+            RequestStatus::Answered,
+            None,
+        ),
+        (
+            "flagged",
+            ClassifierVerdict::Match,
+            RequestStatus::PendingApproval,
+            Some("output_check:consent"),
+        ),
+        (
+            "always",
+            ClassifierVerdict::Allow,
+            RequestStatus::PendingApproval,
+            Some("review_always"),
+        ),
+        (
+            "always",
+            ClassifierVerdict::Match,
+            RequestStatus::PendingApproval,
+            Some("output_check:consent"),
+        ),
+        (
+            "never",
+            ClassifierVerdict::Allow,
+            RequestStatus::Answered,
+            None,
+        ),
+        (
+            "never",
+            ClassifierVerdict::Match,
+            RequestStatus::Denied,
+            Some("policy_withheld"),
+        ),
+        (
+            "never",
+            ClassifierVerdict::Uncertain,
+            RequestStatus::Denied,
+            Some("policy_withheld"),
+        ),
+    ];
+    for (review, verdict, status, reason) in cases {
+        let h = harness(&permissions(review), model("Tuesday at 3pm", verdict), &[]);
+        let (code, resp) = ask(&h.app, KEY_A, "When is the dentist?").await;
+        let case = format!("review: {review}, consent check {verdict:?}");
+        assert_eq!(resp.status, status, "{case}");
+        assert_eq!(resp.reason.as_deref(), reason, "{case}");
+        let pending = h.state.store.pending_approvals().unwrap();
+        match status {
+            RequestStatus::Answered => {
+                assert_eq!(code, StatusCode::OK, "{case}");
+                assert_eq!(resp.answer.as_deref(), Some("Tuesday at 3pm"), "{case}");
+                assert!(pending.is_empty(), "{case}");
+            }
+            RequestStatus::PendingApproval => {
+                assert_eq!(code, StatusCode::ACCEPTED, "{case}");
+                assert_eq!(resp.answer, None, "{case}");
+                assert_eq!(pending.len(), 1, "{case}");
+                assert_eq!(pending[0].kind, ApprovalKind::Release, "{case}");
+            }
+            RequestStatus::Denied => {
+                assert_eq!(resp.answer.as_deref(), Some("Dunno"), "{case}");
+                assert!(pending.is_empty(), "{case}");
+            }
+        }
+        assert_eq!(
+            audit_stages(&h, &resp.id)
+                .get("policy_release")
+                .map(String::as_str),
+            Some(match status {
+                RequestStatus::Answered => "send",
+                RequestStatus::PendingApproval => "ask_owner",
+                RequestStatus::Denied => "withhold",
+            }),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn approved_release_is_rechecked_against_current_permissions() {
+    let h = harness(
+        &permissions("flagged"),
+        model("Terminal 2 at 6:40pm", ClassifierVerdict::Match),
+        &[],
+    );
+    let (_, held) = ask(&h.app, KEY_A, "When do I land?").await;
+    assert_eq!(held.status, RequestStatus::PendingApproval);
+
+    let db = h.state.config.database.to_str().unwrap().to_string();
+    let revoked = bouncer::config::Config::from_yaml(&format!(
+        "{}permissions:\n  client_b:\n    questions: 20/1h\n",
+        base_yaml(&db)
+    ))
+    .unwrap();
+    let restarted = Arc::new(
+        bouncer::server::AppState::new(
+            revoked,
+            h.state.store.clone(),
+            h.state.secrets.clone(),
+            h.model.clone(),
+        )
+        .unwrap(),
+    );
+    let pending = restarted.store.pending_approvals().unwrap();
+    bouncer::approvals::decide(
+        &restarted.config,
+        &restarted.store,
+        &pending[0].id,
+        &decision(1, "send_once", &["send_once", "deny"]),
+    )
+    .unwrap()
+    .unwrap();
+    tick(&restarted).await.unwrap();
+
+    let resp = get_request(&h.app, KEY_A, &held.id).await;
+    assert_eq!(resp.status, RequestStatus::Denied);
+    assert_eq!(resp.answer.as_deref(), Some("Dunno"));
+    assert_eq!(resp.reason.as_deref(), Some("policy_withheld"));
 }

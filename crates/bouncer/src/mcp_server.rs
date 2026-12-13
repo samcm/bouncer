@@ -58,7 +58,14 @@ fn tools() -> Vec<Tool> {
              pending id to check later with get_request when a person must approve it first.",
             schema(json!({
                 "type": "object",
-                "properties": { "question": { "type": "string", "maxLength": 500 } },
+                "properties": {
+                    "question": { "type": "string", "maxLength": 500 },
+                    "purpose": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "Why you are asking, shown to the owner if approval is needed."
+                    }
+                },
                 "required": ["question"],
                 "additionalProperties": false
             })),
@@ -125,7 +132,21 @@ impl ServerHandler for Facade {
                 })
         };
         match request.name.as_ref() {
-            ASK => Ok(reply(ask_as(&self.state, &client, &arg("question")?).await)),
+            ASK => {
+                let purpose = request
+                    .arguments
+                    .as_ref()
+                    .and_then(|a| a.get("purpose"))
+                    .map(|p| {
+                        p.as_str().map(str::to_string).ok_or_else(|| {
+                            ErrorData::invalid_params("'purpose' must be a string", None)
+                        })
+                    })
+                    .transpose()?;
+                Ok(reply(
+                    ask_as(&self.state, &client, &arg("question")?, purpose.as_deref()).await,
+                ))
+            }
             GET_REQUEST => Ok(reply(request_as(&self.state, &client, &arg("id")?))),
             other => Err(ErrorData::invalid_params(
                 format!("unknown tool '{other}'"),

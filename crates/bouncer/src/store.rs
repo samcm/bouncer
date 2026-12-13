@@ -1,3 +1,6 @@
+use crate::approvals::standing::{Offers, Preview};
+use crate::config::Rate;
+use crate::permissions::Proof;
 use anyhow::{Context, bail};
 use bouncer_guard::RedactKind;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -7,7 +10,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use time::OffsetDateTime;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,7 +47,10 @@ pub struct RequestRecord {
     pub answer: Option<String>,
     pub reason: Option<String>,
     pub question: Option<String>,
+    pub purpose: Option<String>,
     pub held_answer: Option<String>,
+    #[serde(skip)]
+    pub(crate) proof: Option<Proof>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -94,19 +100,33 @@ pub struct ApprovalRecord {
     pub kind: ApprovalKind,
     pub reason: String,
     pub state: ApprovalState,
-    pub grant: Option<usize>,
+    pub revision: i64,
+    pub selected_choice: Option<String>,
+    #[serde(skip)]
+    pub displayed: Vec<String>,
+    #[serde(skip)]
+    pub offers: Option<Offers>,
+    #[serde(skip)]
+    pub preview: Option<StoredPreview>,
+    #[serde(skip)]
+    pub pending: Option<StoredPreview>,
     #[serde(skip)]
     pub external_ref: Option<String>,
     #[serde(skip)]
     pub submitted: bool,
     pub created_at: i64,
     pub expires_at: i64,
+    #[serde(skip)]
+    pub decided_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decision {
-    Approve { grant: Option<usize> },
-    Deny,
+/// The outcome of one custom edit at the revision it creates. Never holds the typed text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPreview {
+    pub edit: String,
+    pub revision: i64,
+    pub from: Option<String>,
+    pub preview: Preview,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,7 +149,7 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
-const APPROVAL_COLUMNS: &str = "id, request_id, client, kind, reason, state, grant_index, external_ref, submitted, created_at, expires_at";
+const APPROVAL_COLUMNS: &str = "id, request_id, client, kind, reason, state, revision, selected_choice, displayed_json, offers_json, preview_json, pending_json, external_ref, submitted, created_at, expires_at, decided_at";
 
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
@@ -142,7 +162,7 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
-        if version != SCHEMA_VERSION && (version != 0 || has_tables > 0) {
+        if version != SCHEMA_VERSION && version != 1 && (version != 0 || has_tables > 0) {
             bail!(
                 "database {} has schema version {version}; this build needs {SCHEMA_VERSION}",
                 path.display()
@@ -158,7 +178,9 @@ impl Store {
                  answer TEXT,
                  reason TEXT,
                  question TEXT,
+                 purpose TEXT,
                  held_answer TEXT,
+                 proof_json TEXT,
                  created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL
              );
@@ -171,7 +193,12 @@ impl Store {
                  kind TEXT NOT NULL,
                  reason TEXT NOT NULL,
                  state TEXT NOT NULL,
-                 grant_index INTEGER,
+                 revision INTEGER NOT NULL DEFAULT 1,
+                 selected_choice TEXT,
+                 displayed_json TEXT,
+                 offers_json TEXT,
+                 preview_json TEXT,
+                 pending_json TEXT,
                  external_ref TEXT,
                  submitted INTEGER NOT NULL DEFAULT 0,
                  applied INTEGER NOT NULL DEFAULT 0,
@@ -206,70 +233,59 @@ impl Store {
              );",
         )
         .context("failed to initialize sqlite schema")?;
+        if version == 1 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE requests ADD COLUMN purpose TEXT;
+                 ALTER TABLE requests ADD COLUMN proof_json TEXT;
+                 ALTER TABLE approvals ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+                 ALTER TABLE approvals ADD COLUMN selected_choice TEXT;
+                 ALTER TABLE approvals ADD COLUMN displayed_json TEXT;
+                 ALTER TABLE approvals ADD COLUMN offers_json TEXT;
+                 ALTER TABLE approvals ADD COLUMN preview_json TEXT;
+                 ALTER TABLE approvals ADD COLUMN pending_json TEXT;
+                 UPDATE approvals SET state = 'denied' WHERE applied = 0;",
+            )
+            .context("failed to migrate sqlite schema from version 1")?;
+        }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        if version == 1 {
+            conn.execute_batch("COMMIT")?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn count_recent_requests(&self, client: &str, window_secs: u64) -> anyhow::Result<u32> {
-        let cutoff = now_unix().saturating_sub(window_secs as i64);
-        let count: i64 = self.conn().query_row(
-            "SELECT COUNT(*) FROM requests WHERE client = ?1 AND created_at >= ?2",
-            params![client, cutoff],
-            |row| row.get(0),
-        )?;
-        Ok(u32::try_from(count).unwrap_or(u32::MAX))
-    }
-
-    pub fn active_quota_bonus(&self, client: &str) -> anyhow::Result<u32> {
-        let bonus: i64 = self.conn().query_row(
-            "SELECT COALESCE(SUM(extra_requests), 0) FROM quota_grants WHERE client = ?1 AND expires_at > ?2",
-            params![client, now_unix()],
-            |row| row.get(0),
-        )?;
-        Ok(u32::try_from(bonus).unwrap_or(0))
-    }
-
-    pub fn insert_request(
+    pub(crate) fn reserve_request(
         &self,
-        rec: &RequestRecord,
-        approval: Option<&ApprovalRecord>,
-    ) -> anyhow::Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO requests (id, client, status, answer, reason, question, held_answer, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                rec.id,
-                rec.client,
-                rec.status.as_str(),
-                rec.answer,
-                rec.reason,
-                rec.question,
-                rec.held_answer,
-                rec.created_at,
-                rec.updated_at,
-            ],
+        id: &str,
+        client: &str,
+        rate: Rate,
+    ) -> anyhow::Result<bool> {
+        let now = now_unix();
+        let cutoff = now.saturating_sub(i64::try_from(rate.window_secs)?);
+        let inserted = self.conn().execute(
+            "INSERT INTO requests (id, client, status, reason, created_at, updated_at)
+             SELECT ?1, ?2, 'denied', 'request_interrupted', ?3, ?3
+             WHERE (SELECT COUNT(*) FROM requests WHERE client = ?2 AND created_at > ?4)
+                 < ?5 + (SELECT COALESCE(SUM(extra_requests), 0) FROM quota_grants
+                         WHERE client = ?2 AND expires_at > ?3)",
+            params![id, client, now, cutoff, rate.count],
         )?;
-        if let Some(approval) = approval {
-            insert_approval(&tx, approval)?;
-        }
-        tx.commit()?;
-        Ok(())
+        Ok(inserted == 1)
     }
 
     pub fn get_request(&self, id: &str) -> anyhow::Result<Option<RequestRecord>> {
         self.conn()
             .query_row(
-                "SELECT id, client, status, answer, reason, question, held_answer, created_at, updated_at
+                "SELECT id, client, status, answer, reason, question, purpose, held_answer, created_at, updated_at, proof_json
                  FROM requests WHERE id = ?1",
                 params![id],
                 request_from_row,
@@ -294,25 +310,29 @@ impl Store {
         reason: Option<&str>,
     ) -> anyhow::Result<()> {
         self.conn().execute(
-            "UPDATE requests SET status = ?2, answer = ?3, reason = ?4, question = NULL, held_answer = NULL, updated_at = ?5
+            "UPDATE requests SET status = ?2, answer = ?3, reason = ?4, question = NULL, purpose = NULL, held_answer = NULL, proof_json = NULL, updated_at = ?5
              WHERE id = ?1",
             params![id, status.as_str(), answer, reason, now_unix()],
         )?;
         Ok(())
     }
 
-    pub fn hold_request_for_release(
+    pub(crate) fn hold_request(
         &self,
         id: &str,
-        held_answer: &str,
+        question: &str,
+        purpose: Option<&str>,
+        held_answer: Option<&str>,
+        proof: Option<Proof>,
         approval: &ApprovalRecord,
     ) -> anyhow::Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
-            "UPDATE requests SET status = 'pending_approval', answer = NULL, reason = ?2, held_answer = ?3, updated_at = ?4
+            "UPDATE requests SET status = 'pending_approval', answer = NULL, reason = ?2, held_answer = ?3, updated_at = ?4,
+                 question = ?5, purpose = ?6, proof_json = ?7
              WHERE id = ?1",
-            params![id, approval.reason, held_answer, now_unix()],
+            params![id, approval.reason, held_answer, now_unix(), question, purpose, proof.map(|p| serde_json::to_string(&p)).transpose()?],
         )?;
         insert_approval(&tx, approval)?;
         tx.commit()?;
@@ -321,7 +341,7 @@ impl Store {
 
     pub fn deny_interrupted_requests(&self, answer: &str) -> anyhow::Result<usize> {
         Ok(self.conn().execute(
-            "UPDATE requests SET status = 'denied', answer = ?1, reason = 'approval_interrupted', question = NULL, held_answer = NULL, updated_at = ?2
+            "UPDATE requests SET status = 'denied', answer = ?1, reason = 'approval_interrupted', question = NULL, purpose = NULL, held_answer = NULL, proof_json = NULL, updated_at = ?2
              WHERE status = 'pending_approval'
                AND id NOT IN (SELECT request_id FROM approvals WHERE request_id IS NOT NULL AND applied = 0)",
             params![answer, now_unix()],
@@ -332,13 +352,19 @@ impl Store {
         insert_approval(&self.conn(), approval)
     }
 
-    pub fn has_open_quota_approval(&self, client: &str) -> anyhow::Result<bool> {
-        let count: i64 = self.conn().query_row(
-            "SELECT COUNT(*) FROM approvals WHERE client = ?1 AND kind = 'quota' AND applied = 0",
-            params![client],
+    pub(crate) fn request_quota(&self, approval: &ApprovalRecord) -> anyhow::Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let open: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM approvals WHERE client = ?1 AND kind = 'quota' AND applied = 0)",
+            params![approval.client],
             |row| row.get(0),
         )?;
-        Ok(count > 0)
+        if !open {
+            insert_approval(&tx, approval)?;
+        }
+        tx.commit()?;
+        Ok(!open)
     }
 
     pub fn get_approval(&self, id: &str) -> anyhow::Result<Option<ApprovalRecord>> {
@@ -373,17 +399,116 @@ impl Store {
         Ok(())
     }
 
-    /// Records a decision on a pending approval. Returns false when it was already settled.
-    pub fn decide_approval(&self, id: &str, decision: Decision) -> anyhow::Result<bool> {
-        let (state, grant) = match decision {
-            Decision::Approve { grant } => (ApprovalState::Approved, grant.map(|g| g as i64)),
-            Decision::Deny => (ApprovalState::Denied, None),
-        };
+    /// Settles a pending approval at `revision`. Returns false when it was already settled
+    /// or its revision moved on.
+    pub fn decide_approval(
+        &self,
+        id: &str,
+        revision: i64,
+        state: ApprovalState,
+        choice: Option<&str>,
+        displayed: &[String],
+    ) -> anyhow::Result<bool> {
         let changed = self.conn().execute(
-            "UPDATE approvals SET state = ?2, grant_index = ?3, decided_at = ?4 WHERE id = ?1 AND state = 'pending'",
-            params![id, state.as_str(), grant, now_unix()],
+            "UPDATE approvals SET state = ?3, selected_choice = ?4, displayed_json = ?5, decided_at = ?6
+             WHERE id = ?1 AND revision = ?2 AND state = 'pending'",
+            params![
+                id,
+                revision,
+                state.as_str(),
+                choice,
+                serde_json::to_string(displayed)?,
+                now_unix()
+            ],
         )?;
         Ok(changed == 1)
+    }
+
+    /// Denies a pending approval without a person's choice.
+    pub fn close_approval(&self, id: &str) -> anyhow::Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE approvals SET state = 'denied', decided_at = ?2 WHERE id = ?1 AND state = 'pending'",
+            params![id, now_unix()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Freezes the offers for a release approval once.
+    pub fn freeze_offers(&self, id: &str, offers: &Offers) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE approvals SET offers_json = ?2 WHERE id = ?1 AND offers_json IS NULL",
+            params![id, serde_json::to_string(offers)?],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces the preview waiting to be accepted while the approval is at `revision`.
+    pub fn set_pending_preview(
+        &self,
+        id: &str,
+        revision: i64,
+        pending: Option<&StoredPreview>,
+    ) -> anyhow::Result<bool> {
+        let json = pending.map(serde_json::to_string).transpose()?;
+        let changed = self.conn().execute(
+            "UPDATE approvals SET pending_json = ?3 WHERE id = ?1 AND revision = ?2 AND state = 'pending'",
+            params![id, revision, json],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Makes `preview` the accepted snapshot, moving the approval from `revision` to its revision.
+    pub fn accept_preview(
+        &self,
+        id: &str,
+        revision: i64,
+        preview: &StoredPreview,
+    ) -> anyhow::Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE approvals SET revision = ?3, preview_json = ?4, pending_json = NULL
+             WHERE id = ?1 AND revision = ?2 AND state = 'pending'",
+            params![
+                id,
+                revision,
+                preview.revision,
+                serde_json::to_string(preview)?
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Sums redactions and lists the connectors that answered for one request.
+    pub fn request_evidence(
+        &self,
+        request_id: &str,
+    ) -> anyhow::Result<(Vec<String>, BTreeMap<RedactKind, usize>)> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT stage, outcome, redaction_counts_json FROM audit_events WHERE request_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![request_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut sources = Vec::new();
+        let mut redactions = BTreeMap::new();
+        for row in rows {
+            let (stage, outcome, counts) = row?;
+            if let Some(connector) = stage.strip_prefix("solver_tool:")
+                && outcome == "ok"
+                && !sources.iter().any(|s| s == connector)
+            {
+                sources.push(connector.to_string());
+            }
+            let counts: BTreeMap<RedactKind, usize> = serde_json::from_str(&counts)?;
+            for (kind, n) in counts {
+                *redactions.entry(kind).or_insert(0) += n;
+            }
+        }
+        Ok((sources, redactions))
     }
 
     pub fn expire_approvals(&self) -> anyhow::Result<usize> {
@@ -498,8 +623,8 @@ impl Store {
 
 fn insert_approval(conn: &Connection, a: &ApprovalRecord) -> anyhow::Result<()> {
     conn.execute(
-        "INSERT INTO approvals (id, request_id, client, kind, reason, state, grant_index, external_ref, submitted, created_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO approvals (id, request_id, client, kind, reason, state, revision, external_ref, submitted, created_at, expires_at, displayed_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             a.id,
             a.request_id,
@@ -507,11 +632,12 @@ fn insert_approval(conn: &Connection, a: &ApprovalRecord) -> anyhow::Result<()> 
             a.kind.as_str(),
             a.reason,
             a.state.as_str(),
-            a.grant.map(|g| g as i64),
+            a.revision,
             a.external_ref,
             a.submitted,
             a.created_at,
             a.expires_at,
+            serde_json::to_string(&a.displayed)?,
         ],
     )?;
     Ok(())
@@ -519,6 +645,7 @@ fn insert_approval(conn: &Connection, a: &ApprovalRecord) -> anyhow::Result<()> 
 
 fn request_from_row(row: &Row<'_>) -> rusqlite::Result<anyhow::Result<RequestRecord>> {
     let status: String = row.get(2)?;
+    let proof: Option<String> = row.get(10)?;
     let rec = RequestRecord {
         id: row.get(0)?,
         client: row.get(1)?,
@@ -526,25 +653,44 @@ fn request_from_row(row: &Row<'_>) -> rusqlite::Result<anyhow::Result<RequestRec
         answer: row.get(3)?,
         reason: row.get(4)?,
         question: row.get(5)?,
-        held_answer: row.get(6)?,
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
+        purpose: row.get(6)?,
+        held_answer: row.get(7)?,
+        proof: None,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     };
-    Ok(RequestStatus::parse(&status).map(|status| RequestRecord { status, ..rec }))
+    Ok(RequestStatus::parse(&status).and_then(|status| {
+        let proof = proof.as_deref().map(serde_json::from_str).transpose()?;
+        Ok(RequestRecord {
+            status,
+            proof,
+            ..rec
+        })
+    }))
+}
+
+fn json_column<T: serde::de::DeserializeOwned>(raw: &Option<String>) -> anyhow::Result<Option<T>> {
+    Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
 }
 
 fn approval_from_row(row: &Row<'_>) -> rusqlite::Result<anyhow::Result<ApprovalRecord>> {
     let kind: String = row.get(3)?;
     let state: String = row.get(5)?;
-    let grant: Option<i64> = row.get(6)?;
+    let displayed: Option<String> = row.get(8)?;
+    let offers: Option<String> = row.get(9)?;
+    let preview: Option<String> = row.get(10)?;
+    let pending: Option<String> = row.get(11)?;
     let id: String = row.get(0)?;
     let request_id: Option<String> = row.get(1)?;
     let client: String = row.get(2)?;
     let reason: String = row.get(4)?;
-    let external_ref: Option<String> = row.get(7)?;
-    let submitted: bool = row.get(8)?;
-    let created_at: i64 = row.get(9)?;
-    let expires_at: i64 = row.get(10)?;
+    let revision: i64 = row.get(6)?;
+    let selected_choice: Option<String> = row.get(7)?;
+    let external_ref: Option<String> = row.get(12)?;
+    let submitted: bool = row.get(13)?;
+    let created_at: i64 = row.get(14)?;
+    let expires_at: i64 = row.get(15)?;
+    let decided_at: Option<i64> = row.get(16)?;
     Ok((|| {
         Ok(ApprovalRecord {
             id,
@@ -553,11 +699,17 @@ fn approval_from_row(row: &Row<'_>) -> rusqlite::Result<anyhow::Result<ApprovalR
             kind: ApprovalKind::parse(&kind)?,
             reason,
             state: ApprovalState::parse(&state)?,
-            grant: grant.map(usize::try_from).transpose()?,
+            revision,
+            selected_choice,
+            displayed: json_column(&displayed)?.unwrap_or_default(),
+            offers: json_column(&offers)?,
+            preview: json_column(&preview)?,
+            pending: json_column(&pending)?,
             external_ref,
             submitted,
             created_at,
             expires_at,
+            decided_at,
         })
     })())
 }

@@ -1,0 +1,37 @@
+entity Client = {
+  enabled: Bool,
+  review: String,
+};
+
+entity Agent;
+
+entity Answer = {
+  recipient: Client,
+  chars: Long,
+  flagged: Bool,
+};
+
+entity Source;
+
+action ask appliesTo {
+  principal: Client,
+  resource: Agent,
+};
+
+action receive, requestConsent appliesTo {
+  principal: Client,
+  resource: Answer,
+  context: {
+    approved: Bool,
+    granted: Bool,
+    maxChars: Long,
+  },
+};
+
+action holdStanding appliesTo {
+  principal: Client,
+  resource: Source,
+  context: {
+    fields: Long,
+  },
+};

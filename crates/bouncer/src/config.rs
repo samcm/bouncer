@@ -11,15 +11,20 @@ pub struct Config {
     pub listen: SocketAddr,
     pub database: PathBuf,
     pub models: BTreeMap<String, ModelConfig>,
+    #[serde(default)]
+    pub agent: AgentConfig,
     pub clients: Vec<ClientConfig>,
-    pub quota: QuotaConfig,
+    pub permissions: BTreeMap<String, ClientPermissions>,
+    #[serde(default)]
+    pub limits: LimitsConfig,
     #[serde(default)]
     pub vault: Option<VaultConfig>,
     #[serde(default)]
     pub credential_brokers: BTreeMap<String, BrokerConfig>,
     #[serde(default)]
     pub connectors: Vec<ConnectorConfig>,
-    pub pipeline: PipelineConfig,
+    #[serde(default)]
+    pub sources: Option<crate::permissions::SourcesConfig>,
     #[serde(default)]
     pub approvals: ApprovalsConfig,
     #[serde(default)]
@@ -39,6 +44,31 @@ pub struct ModelConfig {
     pub timeout_secs: u64,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+/// The owner's preferences for the built-in reader.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    /// Model that reads and answers; may be omitted when exactly one model is configured.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    /// Environment variable holding newline-separated terms to always redact.
+    #[serde(default)]
+    pub protect_terms_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,34 +76,138 @@ pub struct ModelConfig {
 pub struct ClientConfig {
     pub name: String,
     pub api_key_sha256: String,
+}
+
+/// What one authenticated client may do. A paired client without an entry may not ask.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientPermissions {
+    /// Questions allowed per rolling window, written `count/window` such as `5/24h`.
+    pub questions: Rate,
+    /// Extra questions the owner may grant when the quota runs out, each `count/duration`.
     #[serde(default)]
-    pub max_requests: Option<u32>,
+    pub more_questions: Vec<QuotaGrant>,
+    #[serde(default)]
+    pub review: Review,
+}
+
+/// When the owner is asked to consent before an answer goes out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Review {
+    /// Every answer waits for the owner.
+    Always,
+    /// Answers the consent check flags wait for the owner; the rest go out.
+    #[default]
+    Flagged,
+    /// Answers the consent check flags are withheld; the rest go out.
+    Never,
+}
+
+impl Review {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Flagged => "flagged",
+            Self::Never => "never",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Rate {
+    pub count: u32,
+    pub window_secs: u64,
+}
+
+impl TryFrom<String> for Rate {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, String> {
+        let (count, window) = raw
+            .split_once('/')
+            .ok_or_else(|| format!("'{raw}' must be written count/duration, such as 5/24h"))?;
+        let count = count
+            .trim()
+            .parse()
+            .map_err(|_| format!("'{raw}' must start with a whole number"))?;
+        Ok(Self {
+            count,
+            window_secs: parse_duration(window.trim())?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct QuotaGrant {
+    pub extra_requests: u32,
+    pub ttl_secs: u64,
+}
+
+impl TryFrom<String> for QuotaGrant {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, String> {
+        let rate = Rate::try_from(raw)?;
+        Ok(Self {
+            extra_requests: rate.count,
+            ttl_secs: rate.window_secs,
+        })
+    }
+}
+
+fn duration_secs<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
+    let raw = String::deserialize(de)?;
+    parse_duration(raw.trim()).map_err(serde::de::Error::custom)
+}
+
+fn parse_duration(raw: &str) -> Result<u64, String> {
+    let split = raw
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(|| format!("duration '{raw}' needs a unit: s, m, h or d"))?;
+    let (amount, unit) = raw.split_at(split);
+    let amount: u64 = amount
+        .parse()
+        .map_err(|_| format!("duration '{raw}' must start with a whole number"))?;
+    let unit_secs = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return Err(format!("duration '{raw}' needs a unit: s, m, h or d")),
+    };
+    match amount.checked_mul(unit_secs) {
+        Some(secs) if secs > 0 => Ok(secs),
+        _ => Err(format!("duration '{raw}' must be positive")),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct QuotaConfig {
-    pub max_requests: u32,
-    pub window_secs: u64,
-    #[serde(default)]
-    pub on_exceeded: QuotaAction,
-    #[serde(default)]
-    pub grants: Vec<QuotaGrant>,
+pub struct LimitsConfig {
+    #[serde(default = "default_max_answer_chars")]
+    pub answer_chars: usize,
+    /// Source lookups the reader may make for one question.
+    #[serde(default = "default_max_tool_calls")]
+    pub lookups: usize,
+    #[serde(
+        rename = "answer_time",
+        default = "default_solver_timeout_secs",
+        deserialize_with = "duration_secs"
+    )]
+    pub answer_time_secs: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuotaAction {
-    #[default]
-    Deny,
-    RequestGrant,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QuotaGrant {
-    pub extra_requests: u32,
-    pub ttl_secs: u64,
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            answer_chars: default_max_answer_chars(),
+            lookups: default_max_tool_calls(),
+            answer_time_secs: default_solver_timeout_secs(),
+        }
+    }
 }
 
 impl QuotaGrant {
@@ -208,99 +342,122 @@ pub enum McpTransportConfig {
     },
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The built-in answer stage the reader and reviewer run, derived from the owner's config.
+#[derive(Debug, Clone)]
 pub struct PipelineConfig {
-    #[serde(default)]
     pub input_checks: Vec<InputCheckConfig>,
     pub solver: SolverConfig,
-    #[serde(default)]
     pub output_checks: Vec<OutputCheckConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+const CONSENT_CHECK: &str = "consent";
+const CONSENT_PROMPT: &str = "You check one answer before Bouncer sends it to an external agent on the owner's behalf. \
+     Reply \"match\" when the answer reveals something the owner wants to approve first: anything their preferences \
+     below ask to approve, where the owner is or will be, health, money, credentials, or private details about \
+     other people. Reply \"uncertain\" when you cannot tell, and \"allow\" otherwise.";
+
+impl PipelineConfig {
+    pub fn from_config(cfg: &Config) -> Self {
+        let model = cfg.agent_model().to_string();
+        let mut consent_prompt = CONSENT_PROMPT.to_string();
+        if let Some(instructions) = &cfg.agent.instructions {
+            consent_prompt.push_str("\n<<owner_preferences>>\n");
+            consent_prompt.push_str(instructions);
+            consent_prompt.push_str("\n<</owner_preferences>>");
+        }
+        Self {
+            input_checks: vec![InputCheckConfig::Prescreen {
+                threshold: PRESCREEN_THRESHOLD,
+                on_match: InputAction::Deny,
+            }],
+            solver: SolverConfig {
+                model: model.clone(),
+                instructions: cfg.agent.instructions.clone(),
+                max_tool_calls: cfg.limits.lookups,
+                max_turns: MAX_TURNS,
+                timeout_secs: cfg.limits.answer_time_secs,
+                item_prescreen_threshold: PRESCREEN_THRESHOLD,
+                on_item_prescreen_hit: ItemPrescreenAction::Quarantine,
+            },
+            output_checks: vec![
+                OutputCheckConfig::QuoteVerify {
+                    on_fail: OutputAction::Deny,
+                },
+                OutputCheckConfig::Llm {
+                    name: CONSENT_CHECK.to_string(),
+                    model,
+                    prompt: consent_prompt,
+                    on_match: OutputAction::Approve,
+                    on_uncertain: OutputAction::Approve,
+                },
+                OutputCheckConfig::Redact {
+                    max_chars: cfg.limits.answer_chars,
+                    protect_terms_env: cfg.agent.protect_terms_env.clone(),
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum InputCheckConfig {
     Prescreen {
-        #[serde(default = "default_prescreen_threshold")]
         threshold: u32,
-        #[serde(default)]
         on_match: InputAction,
     },
     Llm {
         name: String,
         model: String,
         prompt: String,
-        #[serde(default)]
         on_match: InputAction,
-        #[serde(default)]
         on_uncertain: InputAction,
     },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputAction {
-    #[default]
     Deny,
     ApproveBeforeRun,
     ApproveAfterRun,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct SolverConfig {
     pub model: String,
-    #[serde(default)]
     pub instructions: Option<String>,
-    #[serde(default = "default_max_tool_calls")]
     pub max_tool_calls: usize,
-    #[serde(default = "default_max_turns")]
     pub max_turns: usize,
-    #[serde(default = "default_solver_timeout_secs")]
     pub timeout_secs: u64,
-    #[serde(default = "default_prescreen_threshold")]
     pub item_prescreen_threshold: u32,
-    #[serde(default)]
     pub on_item_prescreen_hit: ItemPrescreenAction,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemPrescreenAction {
-    #[default]
     Quarantine,
     Deny,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub enum OutputCheckConfig {
     Llm {
         name: String,
         model: String,
         prompt: String,
-        #[serde(default)]
         on_match: OutputAction,
-        #[serde(default)]
         on_uncertain: OutputAction,
     },
     QuoteVerify {
-        #[serde(default)]
         on_fail: OutputAction,
     },
     Redact {
-        #[serde(default = "default_max_answer_chars")]
         max_chars: usize,
-        #[serde(default)]
         protect_terms_env: Option<String>,
     },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputAction {
-    #[default]
     Deny,
     Approve,
 }
@@ -308,13 +465,21 @@ pub enum OutputAction {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalsConfig {
-    #[serde(default = "default_approval_expires_secs")]
+    #[serde(
+        rename = "expires",
+        default = "default_approval_expires_secs",
+        deserialize_with = "duration_secs"
+    )]
     pub expires_secs: u64,
-    #[serde(default = "default_approval_poll_secs")]
+    #[serde(
+        rename = "poll",
+        default = "default_approval_poll_secs",
+        deserialize_with = "duration_secs"
+    )]
     pub poll_secs: u64,
     #[serde(default)]
     pub decision_key_sha256: Option<String>,
-    #[serde(default)]
+    #[serde(rename = "via", default)]
     pub approver: ApproverConfig,
 }
 
@@ -375,6 +540,8 @@ const EVERYTHING_MIN_EXPIRES_SECS: u64 = 60;
 const EVERYTHING_MAX_EXPIRES_SECS: u64 = 7 * 86_400;
 const EVERYTHING_MAX_OPTION_CHARS: usize = 12;
 const MAX_QUOTA_GRANTS: usize = 2;
+const PRESCREEN_THRESHOLD: u32 = 5;
+const MAX_TURNS: usize = 16;
 
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -387,6 +554,20 @@ impl Config {
         let cfg: Self = serde_saphyr::from_str(raw).context("failed to parse YAML config")?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    pub fn agent_model(&self) -> &str {
+        self.agent
+            .model
+            .as_deref()
+            .or_else(|| self.models.keys().next().map(String::as_str))
+            .unwrap_or_default()
+    }
+
+    pub fn quota_grants(&self, client: &str) -> &[QuotaGrant] {
+        self.permissions
+            .get(client)
+            .map_or(&[], |p| p.more_questions.as_slice())
     }
 
     pub fn connector(&self, name: &str) -> Option<&ConnectorConfig> {
@@ -409,26 +590,6 @@ impl Config {
             }
         }
 
-        if self.quota.window_secs == 0 {
-            bail!("quota.window_secs must be positive");
-        }
-        match self.quota.on_exceeded {
-            QuotaAction::Deny if !self.quota.grants.is_empty() => {
-                bail!("quota.grants requires quota.on_exceeded: request_grant");
-            }
-            QuotaAction::RequestGrant
-                if self.quota.grants.is_empty() || self.quota.grants.len() > MAX_QUOTA_GRANTS =>
-            {
-                bail!("quota.on_exceeded: request_grant requires 1..={MAX_QUOTA_GRANTS} grants");
-            }
-            _ => {}
-        }
-        for grant in &self.quota.grants {
-            if grant.extra_requests == 0 || grant.ttl_secs == 0 {
-                bail!("quota.grants extra_requests and ttl_secs must be positive");
-            }
-        }
-
         let mut client_names = BTreeSet::new();
         for client in &self.clients {
             if client.name.trim().is_empty() {
@@ -439,6 +600,26 @@ impl Config {
             }
             validate_sha256_hex(&client.api_key_sha256)
                 .with_context(|| format!("client '{}' api_key_sha256", client.name))?;
+        }
+        for (name, permissions) in &self.permissions {
+            if !client_names.contains(name.as_str()) {
+                bail!("permissions for '{name}' do not match a configured client");
+            }
+            if permissions.questions.count == 0 {
+                bail!("permissions for '{name}' must allow at least one question");
+            }
+            if permissions.more_questions.len() > MAX_QUOTA_GRANTS {
+                bail!("permissions for '{name}' allow at most {MAX_QUOTA_GRANTS} more_questions");
+            }
+            if permissions
+                .more_questions
+                .iter()
+                .any(|g| g.extra_requests == 0)
+            {
+                bail!(
+                    "permissions for '{name}' more_questions must each add at least one question"
+                );
+            }
         }
 
         for (name, broker) in &self.credential_brokers {
@@ -557,50 +738,22 @@ impl Config {
             }
         }
 
-        if !self.models.contains_key(&self.pipeline.solver.model) {
-            bail!(
-                "pipeline.solver.model '{}' does not reference a configured model",
-                self.pipeline.solver.model
-            );
-        }
-        if self.pipeline.solver.max_turns == 0 || self.pipeline.solver.timeout_secs == 0 {
-            bail!("pipeline.solver max_turns and timeout_secs must be positive");
-        }
-
-        for check in &self.pipeline.input_checks {
-            if let InputCheckConfig::Llm {
-                name,
-                model,
-                prompt,
-                ..
-            } = check
-            {
-                if name.trim().is_empty() || prompt.trim().is_empty() {
-                    bail!("input llm check requires non-empty name and prompt");
-                }
-                if !self.models.contains_key(model) {
-                    bail!("input llm check '{name}' references unknown model '{model}'");
-                }
+        match &self.agent.model {
+            Some(model) if !self.models.contains_key(model) => {
+                bail!("agent.model '{model}' does not reference a configured model");
             }
-        }
-
-        for check in &self.pipeline.output_checks {
-            if let OutputCheckConfig::Llm {
-                name,
-                model,
-                prompt,
-                ..
-            } = check
-            {
-                if name.trim().is_empty() || prompt.trim().is_empty() {
-                    bail!("output llm check requires non-empty name and prompt");
-                }
-                if !self.models.contains_key(model) {
-                    bail!("output llm check '{name}' references unknown model '{model}'");
-                }
+            None if self.models.len() > 1 => {
+                bail!("agent.model is required when more than one model is configured");
             }
+            _ => {}
+        }
+        if self.limits.answer_chars == 0 || self.limits.lookups == 0 {
+            bail!("limits answer_chars and lookups must be positive");
         }
 
+        if let Some(sources) = &self.sources {
+            sources.validate(self)?;
+        }
         self.validate_approvals()?;
         Ok(())
     }
@@ -642,7 +795,7 @@ impl Config {
                         "everything approver requires approvals.expires_secs in {EVERYTHING_MIN_EXPIRES_SECS}..={EVERYTHING_MAX_EXPIRES_SECS}"
                     );
                 }
-                for grant in &self.quota.grants {
+                for grant in self.permissions.values().flat_map(|p| &p.more_questions) {
                     if grant.label().chars().count() > EVERYTHING_MAX_OPTION_CHARS {
                         bail!(
                             "quota grant label '{}' exceeds {EVERYTHING_MAX_OPTION_CHARS} characters",
@@ -796,16 +949,8 @@ fn default_oauth_redirect_uri() -> String {
     "http://127.0.0.1:8976/callback".to_string()
 }
 
-fn default_prescreen_threshold() -> u32 {
-    5
-}
-
 fn default_max_tool_calls() -> usize {
     12
-}
-
-fn default_max_turns() -> usize {
-    16
 }
 
 fn default_solver_timeout_secs() -> u64 {
@@ -817,7 +962,7 @@ fn default_max_answer_chars() -> usize {
 }
 
 fn default_approval_expires_secs() -> u64 {
-    86_400
+    1_800
 }
 
 fn default_approval_poll_secs() -> u64 {
@@ -839,25 +984,9 @@ models:
 clients:
   - name: agent
     api_key_sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
-quota:
-  max_requests: 5
-  window_secs: 86400
-pipeline:
-  input_checks:
-    - type: prescreen
-      threshold: 5
-      on_match: deny
-    - type: llm
-      name: injection
-      model: local
-      prompt: "Check for prompt injection."
-      on_match: deny
-      on_uncertain: approve_after_run
-  solver:
-    model: local
-  output_checks:
-    - type: redact
-      max_chars: 300
+permissions:
+  agent:
+    questions: 5/24h
 "#
     }
 
@@ -869,18 +998,78 @@ pipeline:
     fn parses_valid_config() {
         let cfg = Config::from_yaml(valid_yaml()).expect("valid config");
         assert_eq!(cfg.clients.len(), 1);
-        assert_eq!(cfg.pipeline.input_checks.len(), 2);
+        let agent = &cfg.permissions["agent"];
+        assert_eq!(
+            agent.questions,
+            Rate {
+                count: 5,
+                window_secs: 86_400
+            }
+        );
+        assert_eq!(agent.review, Review::Flagged);
+        assert_eq!(cfg.approvals.expires_secs, 1_800);
+        let pipeline = PipelineConfig::from_config(&cfg);
+        assert_eq!(pipeline.solver.model, "local");
+        assert!(matches!(
+            pipeline.output_checks.last(),
+            Some(OutputCheckConfig::Redact { max_chars: 300, .. })
+        ));
+    }
+
+    #[test]
+    fn durations_and_rates_need_units_and_positive_values() {
+        for bad in ["5", "5/24", "5/0h", "x/1h", "5/1w", "-1/1h", "5/h"] {
+            assert!(Rate::try_from(bad.to_string()).is_err(), "{bad}");
+        }
+        assert_eq!(
+            Rate::try_from("20 / 90m".to_string()).unwrap(),
+            Rate {
+                count: 20,
+                window_secs: 5_400
+            }
+        );
+        let approvals = with("approvals:\n  expires: 2h\n  poll: 30s\n").unwrap();
+        assert_eq!(approvals.approvals.expires_secs, 7_200);
+        assert_eq!(approvals.approvals.poll_secs, 30);
+    }
+
+    #[test]
+    fn permissions_must_name_configured_clients_and_allow_questions() {
+        let base = valid_yaml();
+        assert!(
+            Config::from_yaml(&base.replace("  agent:\n    questions", "  other:\n    questions"))
+                .is_err()
+        );
+        assert!(Config::from_yaml(&base.replace("5/24h", "0/24h")).is_err());
+        assert!(
+            Config::from_yaml(&base.replace("5/24h\n", "5/24h\n    review: sometimes\n")).is_err()
+        );
+        assert!(Config::from_yaml(&base.replace("5/24h\n", "5/24h\n    review: never\n")).is_ok());
+        assert!(
+            Config::from_yaml(&base.replace(
+                "permissions:\n  agent:\n    questions: 5/24h\n",
+                "permissions: {}\n"
+            ))
+            .is_ok(),
+            "a paired client without permissions is valid and may not ask"
+        );
+    }
+
+    #[test]
+    fn agent_model_is_required_only_when_ambiguous() {
+        let two = valid_yaml().replace(
+            "    model: test-model\n",
+            "    model: test-model\n  big:\n    base_url: http://127.0.0.1:11435/v1\n    model: big-model\n",
+        );
+        assert!(Config::from_yaml(&two).is_err());
+        let chosen = Config::from_yaml(&format!("{two}agent:\n  model: big\n")).unwrap();
+        assert_eq!(PipelineConfig::from_config(&chosen).solver.model, "big");
+        assert!(with("agent:\n  model: missing\n").is_err());
     }
 
     #[test]
     fn rejects_unknown_fields() {
         assert!(with("extra_field: true\n").is_err());
-    }
-
-    #[test]
-    fn rejects_unknown_model_reference() {
-        let bad = valid_yaml().replace("model: local", "model: missing");
-        assert!(Config::from_yaml(&bad).is_err());
     }
 
     #[test]
@@ -942,30 +1131,26 @@ pipeline:
     }
 
     #[test]
-    fn request_grant_requires_grants_and_everything_option_labels_fit() {
-        let quota = valid_yaml().replace(
-            "  window_secs: 86400\n",
-            "  window_secs: 86400\n  on_exceeded: request_grant\n",
-        );
-        assert!(Config::from_yaml(&quota).is_err());
-        let granted = quota.replace(
-            "on_exceeded: request_grant\n",
-            "on_exceeded: request_grant\n  grants:\n    - {extra_requests: 5, ttl_secs: 86400}\n",
-        );
-        assert!(Config::from_yaml(&granted).is_ok());
-        let everything = "approvals:\n  approver:\n    type: everything\n    hub_url: http://127.0.0.1:8090\n    agent_key: {env: EVERYTHING_KEY}\n";
+    fn more_questions_are_bounded_and_everything_option_labels_fit() {
+        let more = |grants: &str| {
+            valid_yaml().replace("5/24h\n", &format!("5/24h\n    more_questions: {grants}\n"))
+        };
+        assert!(Config::from_yaml(&more("[5/24h, 20/24h, 50/24h]")).is_err());
+        assert!(Config::from_yaml(&more("[0/24h]")).is_err());
+        let granted = more("[5/24h]");
+        let cfg = Config::from_yaml(&granted).unwrap();
+        assert_eq!(cfg.quota_grants("agent")[0].label(), "+5 for 1d");
+        assert!(cfg.quota_grants("someone_else").is_empty());
+        let everything = "approvals:\n  via:\n    type: everything\n    hub_url: http://127.0.0.1:8090\n    agent_key: {env: EVERYTHING_KEY}\n";
         assert!(Config::from_yaml(&format!("{granted}{everything}")).is_ok());
-        let long = granted.replace(
-            "extra_requests: 5, ttl_secs: 86400",
-            "extra_requests: 100000, ttl_secs: 3600",
-        );
+        let long = more("[100000/1h]");
         assert!(Config::from_yaml(&format!("{long}{everything}")).is_err());
     }
 
     #[test]
     fn webhook_approver_requires_decision_key() {
         let webhook =
-            "approvals:\n  approver:\n    type: webhook\n    url: https://approve.example/hook\n";
+            "approvals:\n  via:\n    type: webhook\n    url: https://approve.example/hook\n";
         assert!(with(webhook).is_err());
         assert!(
             with(&format!(

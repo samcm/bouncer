@@ -2,8 +2,9 @@ use crate::config::{
     InputAction, InputCheckConfig, OutputAction, OutputCheckConfig, PipelineConfig,
 };
 use crate::connectors::Connectors;
-use crate::model::{ClassifierVerdict, ModelClient};
-use crate::solver::{SolveFailure, solve};
+use crate::model::{ClassifierVerdict, ModelClient, RelevanceVerdict};
+use crate::permissions::{Disclosure, Permissions};
+use crate::solver::{SolveFailure, SolverDraft, repair, solve};
 use crate::store::{ApprovalKind, AuditEvent, RequestStatus};
 use bouncer_guard::{
     Canary, PrescreenConfig, PrescreenDecision, RedactConfig, RedactKind, prescreen, redact,
@@ -18,6 +19,7 @@ pub const FALLBACK_ANSWER: &str = "Dunno";
 pub struct Deps<'a> {
     pub model: &'a dyn ModelClient,
     pub connectors: &'a Connectors,
+    pub permissions: &'a Permissions,
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +29,7 @@ pub struct PipelineOutcome {
     pub reason: Option<String>,
     pub approval: Option<ApprovalKind>,
     pub held_answer: Option<String>,
+    pub disclosure: Option<Disclosure>,
     pub audit_events: Vec<AuditEvent>,
 }
 
@@ -74,6 +77,12 @@ impl Audit {
         });
     }
 
+    pub(crate) fn persist(self, store: &crate::store::Store) -> anyhow::Result<()> {
+        self.events
+            .iter()
+            .try_for_each(|event| store.record_audit(event))
+    }
+
     fn finish(
         self,
         status: RequestStatus,
@@ -86,6 +95,7 @@ impl Audit {
             reason,
             approval: None,
             held_answer: None,
+            disclosure: None,
             audit_events: self.events,
         }
     }
@@ -117,6 +127,14 @@ fn verdict_str(verdict: ClassifierVerdict) -> &'static str {
         ClassifierVerdict::Allow => "allow",
         ClassifierVerdict::Uncertain => "uncertain",
         ClassifierVerdict::Match => "match",
+    }
+}
+
+fn relevance_str(verdict: RelevanceVerdict) -> &'static str {
+    match verdict {
+        RelevanceVerdict::Minimal => "minimal",
+        RelevanceVerdict::Overshares => "overshares",
+        RelevanceVerdict::Uncertain => "uncertain",
     }
 }
 
@@ -218,14 +236,7 @@ async fn answer_stage(
     let solver_started = Instant::now();
     let solved = tokio::time::timeout(
         Duration::from_secs(cfg.solver.timeout_secs),
-        solve(
-            question,
-            &cfg.solver,
-            canary.token(),
-            deps.model,
-            deps.connectors,
-            &mut audit,
-        ),
+        solve(question, &cfg.solver, canary.token(), deps, &mut audit),
     )
     .await;
     let draft = match solved {
@@ -243,13 +254,107 @@ async fn answer_stage(
         }
     };
 
-    if canary.leaked_in(&draft.answer) || draft.quotes.iter().any(|q| canary.leaked_in(q)) {
+    release(audit, question, cfg, deps, hold_after_run, &canary, draft).await
+}
+
+async fn release(
+    mut audit: Audit,
+    question: &str,
+    cfg: &PipelineConfig,
+    deps: Deps<'_>,
+    hold_after_run: Option<String>,
+    canary: &Canary,
+    mut candidate: SolverDraft,
+) -> PipelineOutcome {
+    let mut repaired = false;
+    loop {
+        let checked =
+            match check_candidate(&mut audit, question, cfg, deps, canary, &candidate).await {
+                Ok(checked) => checked,
+                Err(reason) => return audit.deny(reason),
+            };
+
+        let started = Instant::now();
+        let verdict = deps
+            .model
+            .review(&cfg.solver.model, question, &checked.outgoing)
+            .await;
+        audit.push(
+            "output_review",
+            verdict
+                .as_ref()
+                .map_or("error_fail_closed", |v| relevance_str(*v)),
+            None,
+            Some(started),
+        );
+        match verdict {
+            Err(_) => return audit.deny("review_error"),
+            Ok(RelevanceVerdict::Uncertain) => return audit.deny("review_uncertain"),
+            Ok(RelevanceVerdict::Overshares) if repaired => return audit.deny("review_overshare"),
+            Ok(RelevanceVerdict::Minimal) => {
+                let disclosure = candidate
+                    .disclosure
+                    .filter(|d| d.text() == checked.outgoing);
+                let source_hold = candidate
+                    .requires_consent
+                    .then(|| "source_consent".to_string());
+                let mut outcome = match hold_after_run.or(source_hold).or(checked.hold) {
+                    Some(reason) => {
+                        audit.hold(ApprovalKind::Release, reason, Some(checked.outgoing))
+                    }
+                    None => audit.finish(RequestStatus::Answered, Some(checked.outgoing), None),
+                };
+                outcome.disclosure = disclosure;
+                return outcome;
+            }
+            Ok(RelevanceVerdict::Overshares) => {
+                repaired = true;
+                let started = Instant::now();
+                let rewrite = repair(
+                    question,
+                    &checked.outgoing,
+                    &candidate.quotes,
+                    &cfg.solver,
+                    canary.token(),
+                    deps.model,
+                )
+                .await;
+                let Ok(rewrite) = rewrite else {
+                    audit.push("repair", "error_fail_closed", None, Some(started));
+                    return audit.deny("repair_error");
+                };
+                audit.push("repair", "ok", None, Some(started));
+                candidate = SolverDraft {
+                    answer: rewrite.answer,
+                    quotes: rewrite.quotes,
+                    disclosure: None,
+                    ..candidate
+                };
+            }
+        }
+    }
+}
+
+struct Checked {
+    outgoing: String,
+    hold: Option<String>,
+}
+
+async fn check_candidate(
+    audit: &mut Audit,
+    question: &str,
+    cfg: &PipelineConfig,
+    deps: Deps<'_>,
+    canary: &Canary,
+    candidate: &SolverDraft,
+) -> Result<Checked, String> {
+    if canary.leaked_in(&candidate.answer) || candidate.quotes.iter().any(|q| canary.leaked_in(q)) {
         audit.push("output_canary", "leaked", Some("canary".to_string()), None);
-        return audit.deny("canary_leak");
+        return Err("canary_leak".to_string());
     }
 
-    let mut current_answer = draft.answer.clone();
-    let mut hold_reason = hold_after_run;
+    let mut current_answer = candidate.answer.clone();
+    let mut hold_reason = None;
     let mut saw_redact = false;
 
     for check in &cfg.output_checks {
@@ -269,7 +374,7 @@ async fn answer_stage(
                 let Ok(classification) = deps.model.classify(model_name, prompt, &payload).await
                 else {
                     audit.push(&stage, "error_fail_closed", None, Some(started));
-                    return audit.deny(format!("output_check_error:{name}"));
+                    return Err(format!("output_check_error:{name}"));
                 };
                 audit.push(
                     &stage,
@@ -284,14 +389,14 @@ async fn answer_stage(
                 };
                 match action {
                     None => {}
-                    Some(OutputAction::Deny) => return audit.deny(format!("output_check:{name}")),
+                    Some(OutputAction::Deny) => return Err(format!("output_check:{name}")),
                     Some(OutputAction::Approve) => {
                         hold_reason.get_or_insert_with(|| format!("output_check:{name}"));
                     }
                 }
             }
             OutputCheckConfig::QuoteVerify { on_fail } => {
-                let qcheck = verify_quotes(&draft.quotes, &draft.sources);
+                let qcheck = verify_quotes(&candidate.quotes, &candidate.sources);
                 audit.push(
                     "output_quote_verify",
                     if qcheck.verified { "pass" } else { "fail" },
@@ -300,7 +405,7 @@ async fn answer_stage(
                 );
                 if !qcheck.verified {
                     match on_fail {
-                        OutputAction::Deny => return audit.deny("quote_verify_failed"),
+                        OutputAction::Deny => return Err("quote_verify_failed".to_string()),
                         OutputAction::Approve => {
                             hold_reason.get_or_insert_with(|| "quote_verify_failed".to_string());
                         }
@@ -342,10 +447,10 @@ async fn answer_stage(
         audit.push_counts("output_redact_default", outcome, None, res.counts, None);
     }
 
-    match hold_reason {
-        Some(reason) => audit.hold(ApprovalKind::Release, reason, Some(current_answer)),
-        None => audit.finish(RequestStatus::Answered, Some(current_answer), None),
-    }
+    Ok(Checked {
+        outgoing: current_answer,
+        hold: hold_reason,
+    })
 }
 
 fn load_protect_terms(env_name: Option<&str>) -> Vec<String> {

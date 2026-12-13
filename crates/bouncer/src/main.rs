@@ -3,7 +3,7 @@ use bouncer::approvals::{self, DecideError};
 use bouncer::config::Config;
 use bouncer::model::OpenAiModelClient;
 use bouncer::server::{AppState, build_secrets, router};
-use bouncer::store::{Decision, Store};
+use bouncer::store::{ApprovalKind, Store};
 use bouncer::vault::Vault;
 use clap::{Parser, Subcommand};
 use std::io::{BufRead, Read, Write};
@@ -88,7 +88,7 @@ enum ApprovalsCommand {
         #[arg(long, env = "BOUNCER_CONFIG")]
         config: PathBuf,
     },
-    /// Show the held question and answer for one approval.
+    /// Show the held question, answer and choices for one approval.
     Show {
         #[arg(long, env = "BOUNCER_CONFIG")]
         config: PathBuf,
@@ -98,9 +98,10 @@ enum ApprovalsCommand {
         #[arg(long, env = "BOUNCER_CONFIG")]
         config: PathBuf,
         id: String,
-        /// Which configured quota grant to give, for quota approvals.
+        /// The choice ID to take, as listed by `show`. Defaults to `send_once` for held
+        /// answers and `run` for lookups; quota approvals need one.
         #[arg(long)]
-        grant: Option<usize>,
+        choice: Option<String>,
     },
     Deny {
         #[arg(long, env = "BOUNCER_CONFIG")]
@@ -208,7 +209,7 @@ fn vault(command: VaultCommand) -> anyhow::Result<()> {
 }
 
 fn approvals_cli(command: ApprovalsCommand) -> anyhow::Result<()> {
-    let (config, id, decision) = match command {
+    let (config, id, choice) = match command {
         ApprovalsCommand::List { config } => {
             let (_, store) = open(&config)?;
             let mut out = std::io::stdout().lock();
@@ -233,18 +234,37 @@ fn approvals_cli(command: ApprovalsCommand) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&ticket)?);
             return Ok(());
         }
-        ApprovalsCommand::Approve { config, id, grant } => {
-            (config, id, Decision::Approve { grant })
-        }
-        ApprovalsCommand::Deny { config, id } => (config, id, Decision::Deny),
+        ApprovalsCommand::Approve { config, id, choice } => (config, id, choice),
+        ApprovalsCommand::Deny { config, id } => (config, id, Some(approvals::DENY.to_string())),
     };
     let (cfg, store) = open(&config)?;
-    match approvals::decide(&cfg, &store, &id, decision)? {
+    let approval = store
+        .get_approval(&id)?
+        .with_context(|| format!("no approval '{id}'"))?;
+    let choice = match (choice, approval.kind) {
+        (Some(choice), _) => choice,
+        (None, ApprovalKind::Release) => approvals::SEND_ONCE.to_string(),
+        (None, ApprovalKind::Run) => approvals::RUN.to_string(),
+        (None, ApprovalKind::Quota) => bail!("quota approvals need --choice; see `show`"),
+    };
+    let ticket = approvals::ticket(&cfg, &store, &approval)?;
+    let decision = approvals::Decision {
+        revision: ticket.revision,
+        choice,
+        displayed: ticket.choices.into_iter().map(|c| c.id).collect(),
+    };
+    match approvals::decide(&cfg, &store, &id, &decision)? {
         Ok(()) => println!("recorded; the server applies it on its next approvals pass"),
         Err(DecideError::NotFound) => bail!("no approval '{id}'"),
-        Err(DecideError::AlreadySettled) => bail!("approval '{id}' is already settled"),
-        Err(DecideError::InvalidGrant) => {
-            bail!("quota approvals need --grant <index>; other approvals take none")
+        Err(DecideError::AlreadySettled | DecideError::Expired) => {
+            bail!("approval '{id}' is already settled")
+        }
+        Err(DecideError::StaleRevision) => bail!("approval '{id}' changed; run `show` again"),
+        Err(DecideError::InvalidChoice | DecideError::NotEditable | DecideError::InvalidEdit) => {
+            bail!(
+                "'{}' is not a choice of approval '{id}'; see `show`",
+                decision.choice
+            )
         }
     }
     Ok(())

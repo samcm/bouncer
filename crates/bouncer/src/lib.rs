@@ -1,12 +1,16 @@
 pub mod approvals;
 pub mod config;
 pub mod connectors;
+pub mod feedback;
 pub mod http;
 pub mod mcp_server;
 pub mod model;
+pub mod permissions;
 pub mod pipeline;
+pub mod policy;
 pub mod secrets;
 pub mod server;
 pub mod solver;
 pub mod store;
+pub mod suggestions;
 pub mod vault;

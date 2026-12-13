@@ -90,7 +90,7 @@ async fn http_connector_answers_from_fenced_paths_and_verifies_quotes() {
         ),
     ]);
     let h = harness(
-        &format!("{DEFAULT_QUOTA}{}{DEFAULT_PIPELINE}", http_connector(&base)),
+        &format!("{DEFAULT_PERMISSIONS}{}", http_connector(&base)),
         model,
         &[("notes_token", "notes-token")],
     );
@@ -135,7 +135,7 @@ async fn fabricated_quotes_are_denied() {
     model.quotes = vec!["Dentist appointment Friday".to_string()];
     model.tool_plan = plan(&[("notes__request", json!({"path": "/notes/1"}))]);
     let h = harness(
-        &format!("{DEFAULT_QUOTA}{}{DEFAULT_PIPELINE}", http_connector(&base)),
+        &format!("{DEFAULT_PERMISSIONS}{}", http_connector(&base)),
         model,
         &[("notes_token", "notes-token")],
     );
@@ -153,7 +153,7 @@ async fn injected_items_are_quarantined_or_deny_the_request() {
         model.tool_plan = plan(&[("notes__request", json!({"path": "/notes/evil"}))]);
         model
     };
-    let sections = format!("{DEFAULT_QUOTA}{}{DEFAULT_PIPELINE}", http_connector(&base));
+    let sections = format!("{DEFAULT_PERMISSIONS}{}", http_connector(&base));
 
     let h = harness(&sections, make(), &[("notes_token", "notes-token")]);
     let (_, resp) = ask(&h.app, KEY_A, "What does the note say?").await;
@@ -170,16 +170,6 @@ async fn injected_items_are_quarantined_or_deny_the_request() {
             .map(String::as_str),
         Some("quarantined")
     );
-
-    let deny = sections.replace(
-        "    model: local\n  output_checks",
-        "    model: local\n    on_item_prescreen_hit: deny\n  output_checks",
-    );
-    let h = harness(&deny, make(), &[("notes_token", "notes-token")]);
-    let (_, resp) = ask(&h.app, KEY_A, "What does the note say?").await;
-    assert_eq!(resp.status, RequestStatus::Denied);
-    assert_eq!(resp.reason.as_deref(), Some("item_prescreen"));
-    assert_eq!(h.model.answer_calls(), 0);
 }
 
 #[derive(Clone, Default)]
@@ -254,11 +244,7 @@ async fn mcp_connector_exposes_only_allowlisted_tools() {
         ("docs__search_notes", json!({"q": "dentist"})),
         ("docs__delete_note", json!({})),
     ]);
-    let h = harness(
-        &format!("{DEFAULT_QUOTA}{connector}{DEFAULT_PIPELINE}"),
-        model,
-        &[],
-    );
+    let h = harness(&format!("{DEFAULT_PERMISSIONS}{connector}"), model, &[]);
 
     let (_, resp) = ask(&h.app, KEY_A, "When is the dentist?").await;
     assert_eq!(resp.status, RequestStatus::Answered, "{resp:?}");
@@ -276,7 +262,7 @@ async fn mcp_connector_exposes_only_allowlisted_tools() {
 async fn unreachable_connectors_contribute_no_tools() {
     let connector = "connectors:\n  - type: mcp\n    name: gone\n    transport:\n      kind: http\n      url: http://127.0.0.1:9/mcp\n    timeout_secs: 2\n    allowed_tools: [search]\n";
     let h = harness(
-        &format!("{DEFAULT_QUOTA}{connector}{DEFAULT_PIPELINE}"),
+        &format!("{DEFAULT_PERMISSIONS}{connector}"),
         StubModel::answering("Dunno"),
         &[],
     );
@@ -294,7 +280,7 @@ async fn unreachable_connectors_contribute_no_tools() {
 async fn mcp_facade_answers_authenticated_clients() {
     bouncer::http::install_crypto_provider();
     let h = harness(
-        &format!("{DEFAULT_QUOTA}{DEFAULT_PIPELINE}mcp_server: {{}}\n"),
+        "permissions:\n  client_b:\n    questions: 5/1h\n    review: never\nmcp_server: {}\n",
         StubModel::answering("All good"),
         &[],
     );
@@ -350,5 +336,26 @@ async fn mcp_facade_answers_authenticated_clients() {
         status,
         StatusCode::NOT_FOUND,
         "facade requests belong to the calling client"
+    );
+
+    let unpermitted = ()
+        .serve(StreamableHttpClientTransport::with_client(
+            reqwest::Client::new(),
+            StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp")).auth_header(KEY_A),
+        ))
+        .await
+        .expect("paired clients connect");
+    let mut params = CallToolRequestParams::new("ask");
+    params.arguments = Some(json!({"question": "Status?"}).as_object().cloned().unwrap());
+    let result = unpermitted.call_tool(params).await.expect("ask");
+    assert_eq!(result.is_error, Some(true));
+    let ContentBlock::Text(text) = &result.content[0] else {
+        panic!("text reply");
+    };
+    assert_eq!(text.text, "forbidden");
+    assert_eq!(
+        h.model.answer_calls(),
+        1,
+        "an unpermitted ask never reaches the reader"
     );
 }

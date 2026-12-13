@@ -115,9 +115,7 @@ impl HttpConnector {
         else {
             bail!("not an http connector");
         };
-        let mut base = Url::parse(base_url).context("invalid base_url")?;
-        let trimmed = base.path().trim_end_matches('/').to_string();
-        base.set_path(&trimmed);
+        let base = Url::parse(base_url).context("invalid base_url")?;
         let allowed = allowed_paths
             .iter()
             .map(|p| PathPattern::parse(p))
@@ -147,7 +145,7 @@ impl HttpConnector {
             bail!("path '{path}' is not allowed");
         };
         let mut url = self.base.clone();
-        let full_path = format!("{}{path}", self.base.path());
+        let full_path = format!("{}{path}", self.base.path().trim_end_matches('/'));
         url.set_path(&full_path);
         if let Some(query) = query {
             let mut pairs = url.query_pairs_mut();
@@ -170,6 +168,25 @@ impl HttpConnector {
         }
         tracing::debug!(connector = %self.name, pattern = %pattern.raw, "http connector request allowed");
         Ok(url)
+    }
+
+    /// GETs a fenced path as JSON. Fails on a non-success status, a truncated body, or
+    /// anything that is not JSON.
+    pub async fn get_json(&self, path: &str) -> anyhow::Result<Value> {
+        if !self.methods.iter().any(|m| m == "GET") {
+            bail!("method 'GET' is not allowed");
+        }
+        let url = self.fenced_url(path, None)?;
+        let req = self
+            .secrets
+            .authorize(self.http.get(url), &self.auth)
+            .await?;
+        let resp = req.send().await.context("request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("HTTP {}", status.as_u16());
+        }
+        crate::http::read_json(resp, self.max_response_bytes).await
     }
 }
 

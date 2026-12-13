@@ -1,37 +1,44 @@
-use crate::approvals::{self, Approver, DecideError};
-use crate::config::{ClientConfig, Config, QuotaAction};
+use crate::approvals::standing::{Edit, Standing, StandingPermissions};
+use crate::approvals::{self, Approver, DecideError, Decision, EditReply};
+use crate::config::{ClientConfig, Config, PipelineConfig};
 use crate::connectors::Connectors;
 use crate::model::ModelClient;
-use crate::pipeline::{Deps, run_pipeline};
+use crate::permissions::{Grant, Permissions};
+use crate::pipeline::{Deps, FALLBACK_ANSWER, PipelineOutcome, run_pipeline};
+use crate::policy::{Disclosure, Policy, Release};
 use crate::secrets::Secrets;
-use crate::store::{
-    ApprovalKind, ApprovalRecord, Decision, RequestRecord, RequestStatus, Store, now_unix,
-};
+use crate::store::{ApprovalKind, ApprovalRecord, AuditEvent, RequestStatus, Store};
 use crate::vault::Vault;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-const MAX_BODY_BYTES: usize = 2048;
+const MAX_BODY_BYTES: usize = 8 * 1024;
 const MAX_QUESTION_CHARS: usize = 500;
+const MAX_PURPOSE_CHARS: usize = 200;
 
 pub struct AppState {
     pub config: Config,
+    pub pipeline: PipelineConfig,
+    pub policy: Arc<Policy>,
     pub store: Arc<Store>,
     pub model: Arc<dyn ModelClient>,
     pub secrets: Arc<Secrets>,
     pub connectors: Connectors,
     pub approver: Arc<dyn Approver>,
+    pub standing: Arc<dyn Standing>,
     pub approvals_wake: Notify,
+    pub permissions: Arc<Permissions>,
 }
 
 impl AppState {
@@ -43,7 +50,22 @@ impl AppState {
     ) -> anyhow::Result<Self> {
         let connectors = Connectors::from_config(&config, secrets.clone())?;
         let approver = approvals::approver_from_config(&config, secrets.clone())?;
+        let pipeline = PipelineConfig::from_config(&config);
+        let policy = Arc::new(Policy::from_config(&config)?);
+        let permissions = Arc::new(Permissions::new(
+            &config,
+            store.clone(),
+            secrets.clone(),
+            policy.clone(),
+        )?);
         Ok(Self {
+            standing: Arc::new(StandingPermissions {
+                permissions: permissions.clone(),
+                model: model.clone(),
+                solver: pipeline.solver.clone(),
+            }),
+            pipeline,
+            policy,
             config,
             store,
             model,
@@ -51,6 +73,7 @@ impl AppState {
             connectors,
             approver,
             approvals_wake: Notify::new(),
+            permissions,
         })
     }
 }
@@ -71,6 +94,8 @@ pub fn build_secrets(config: &Config, store: &Arc<Store>) -> anyhow::Result<Arc<
 #[serde(deny_unknown_fields)]
 pub struct AskRequest {
     pub question: String,
+    #[serde(default)]
+    pub purpose: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -109,16 +134,6 @@ impl IntoResponse for ApiError {
 #[derive(Debug, Clone)]
 pub struct AuthedClient(pub String);
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case", tag = "decision")]
-pub enum DecisionRequest {
-    Approve {
-        #[serde(default)]
-        grant: Option<usize>,
-    },
-    Deny,
-}
-
 pub fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz))
@@ -126,6 +141,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/requests/{id}", get(get_request))
         .route("/v1/approvals", get(list_approvals))
         .route("/v1/approvals/{id}", post(decide_approval))
+        .route("/v1/permissions", get(list_permissions))
+        .route("/v1/permissions/{id}", delete(revoke_permission))
+        .route("/v1/approvals/{id}/edits", post(edit_approval))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     if let Some(mcp) = &state.config.mcp_server {
         let facade = Router::new()
@@ -174,7 +192,13 @@ async fn ask(
     Json(payload): Json<AskRequest>,
 ) -> Result<(StatusCode, Json<AskResponse>), ApiError> {
     let client = authenticate(&headers, &state.config.clients)?;
-    let resp = ask_as(&state, &client.name, &payload.question).await?;
+    let resp = ask_as(
+        &state,
+        &client.name,
+        &payload.question,
+        payload.purpose.as_deref(),
+    )
+    .await?;
     let code = match resp.status {
         RequestStatus::PendingApproval => StatusCode::ACCEPTED,
         RequestStatus::Answered | RequestStatus::Denied => StatusCode::OK,
@@ -186,6 +210,7 @@ pub async fn ask_as(
     state: &Arc<AppState>,
     client_name: &str,
     question: &str,
+    purpose: Option<&str>,
 ) -> Result<AskResponse, ApiError> {
     let cfg = &state.config;
     let Some(client) = cfg.clients.iter().find(|c| c.name == client_name) else {
@@ -201,78 +226,94 @@ pub async fn ask_as(
             format!("question must be 1..={MAX_QUESTION_CHARS} characters"),
         ));
     }
+    let purpose = purpose.map(str::trim);
+    if purpose.is_some_and(|p| p.is_empty() || p.chars().count() > MAX_PURPOSE_CHARS) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("purpose must be 1..={MAX_PURPOSE_CHARS} characters"),
+        ));
+    }
 
-    let base_limit = client.max_requests.unwrap_or(cfg.quota.max_requests);
+    let permissions = cfg
+        .permissions
+        .get(&client.name)
+        .filter(|_| state.policy.may_ask(&client.name))
+        .ok_or_else(|| ApiError(StatusCode::FORBIDDEN, "forbidden".to_string()))?;
+
     let store = &state.store;
-    let bonus = store
-        .active_quota_bonus(&client.name)
-        .map_err(|_| ApiError::internal())?;
-    let recent = store
-        .count_recent_requests(&client.name, cfg.quota.window_secs)
-        .map_err(|_| ApiError::internal())?;
-    if recent >= base_limit.saturating_add(bonus) {
+    let id = Uuid::now_v7().to_string();
+    if !store
+        .reserve_request(&id, &client.name, permissions.questions)
+        .map_err(|_| ApiError::internal())?
+    {
         let mut message = "quota exceeded".to_string();
-        if cfg.quota.on_exceeded == QuotaAction::RequestGrant {
-            if !store
-                .has_open_quota_approval(&client.name)
+        if !permissions.more_questions.is_empty() {
+            let approval =
+                approvals::new_approval(cfg, None, &client.name, ApprovalKind::Quota, "quota");
+            if store
+                .request_quota(&approval)
                 .map_err(|_| ApiError::internal())?
             {
-                let approval =
-                    approvals::new_approval(cfg, None, &client.name, ApprovalKind::Quota, "quota");
-                store
-                    .insert_approval(&approval)
-                    .map_err(|_| ApiError::internal())?;
                 state.approvals_wake.notify_one();
             }
-            message.push_str("; more requests were requested from the approver");
+            message.push_str("; asked the owner for more questions");
         }
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, message));
     }
 
-    let id = Uuid::now_v7().to_string();
     let outcome = run_pipeline(
         &id,
         &client.name,
         question,
-        &cfg.pipeline,
+        &state.pipeline,
         Deps {
             model: state.model.as_ref(),
             connectors: &state.connectors,
+            permissions: &state.permissions,
         },
     )
     .await;
+    settle(state, id, &client.name, question, purpose, outcome)
+        .await
+        .map_err(|_| ApiError::internal())
+}
 
-    let approval: Option<ApprovalRecord> = outcome.approval.map(|kind| {
-        approvals::new_approval(
-            cfg,
+pub(crate) async fn settle(
+    state: &AppState,
+    id: String,
+    client: &str,
+    question: &str,
+    purpose: Option<&str>,
+    outcome: PipelineOutcome,
+) -> anyhow::Result<AskResponse> {
+    let outcome = gate_release(state, &id, client, outcome).await;
+    for event in &outcome.audit_events {
+        state.store.record_audit(event)?;
+    }
+    if let Some(kind) = outcome.approval {
+        let approval = approvals::new_approval(
+            &state.config,
             Some(&id),
-            &client.name,
+            client,
             kind,
             outcome.reason.as_deref().unwrap_or("hold"),
-        )
-    });
-    let now = now_unix();
-    let record = RequestRecord {
-        id: id.clone(),
-        client: client.name.clone(),
-        status: outcome.status,
-        answer: outcome.answer.clone(),
-        reason: outcome.reason.clone(),
-        question: approval.as_ref().map(|_| question.to_string()),
-        held_answer: outcome.held_answer,
-        created_at: now,
-        updated_at: now,
-    };
-    store
-        .insert_request(&record, approval.as_ref())
-        .map_err(|_| ApiError::internal())?;
-    for event in &outcome.audit_events {
-        store
-            .record_audit(event)
-            .map_err(|_| ApiError::internal())?;
-    }
-    if approval.is_some() {
+        );
+        state.store.hold_request(
+            &id,
+            question,
+            purpose,
+            outcome.held_answer.as_deref(),
+            outcome.disclosure.map(|d| d.proof()),
+            &approval,
+        )?;
         state.approvals_wake.notify_one();
+    } else {
+        state.store.finish_request(
+            &id,
+            outcome.status,
+            outcome.answer.as_deref(),
+            outcome.reason.as_deref(),
+        )?;
     }
 
     Ok(AskResponse {
@@ -281,6 +322,75 @@ pub async fn ask_as(
         answer: outcome.answer,
         reason: outcome.reason,
     })
+}
+
+async fn gate_release(
+    state: &AppState,
+    request_id: &str,
+    client: &str,
+    mut outcome: PipelineOutcome,
+) -> PipelineOutcome {
+    if outcome.status == RequestStatus::Denied {
+        return outcome;
+    }
+    let flagged = outcome.approval.is_some();
+    let text = outcome
+        .held_answer
+        .take()
+        .or_else(|| outcome.answer.take())
+        .unwrap_or_default();
+    let granted = if flagged && let Some(disclosure) = &outcome.disclosure {
+        state
+            .permissions
+            .covering(client, disclosure)
+            .await
+            .is_ok_and(|id| id.is_some())
+    } else {
+        false
+    };
+    let release = state.policy.release(&Disclosure {
+        client,
+        recipient: client,
+        text: &text,
+        flagged,
+        approved: false,
+        granted,
+    });
+    let decision = match release {
+        Release::Send => {
+            outcome.status = RequestStatus::Answered;
+            outcome.answer = Some(text);
+            outcome.reason = None;
+            outcome.approval = None;
+            if granted { "granted" } else { "send" }
+        }
+        Release::AskOwner => {
+            outcome.status = RequestStatus::PendingApproval;
+            outcome
+                .reason
+                .get_or_insert_with(|| "review_always".to_string());
+            outcome.approval = Some(ApprovalKind::Release);
+            outcome.held_answer = Some(text);
+            "ask_owner"
+        }
+        Release::Withhold => {
+            outcome.status = RequestStatus::Denied;
+            outcome.answer = Some(FALLBACK_ANSWER.to_string());
+            outcome.reason = Some("policy_withheld".to_string());
+            outcome.approval = None;
+            "withhold"
+        }
+    };
+    outcome.audit_events.push(AuditEvent {
+        request_id: request_id.to_string(),
+        client: client.to_string(),
+        stage: "policy_release".to_string(),
+        outcome: decision.to_string(),
+        rule: None,
+        redaction_counts: BTreeMap::new(),
+        duration_ms: 0,
+    });
+    outcome
 }
 
 async fn get_request(
@@ -322,29 +432,68 @@ async fn decide_approval(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(payload): Json<DecisionRequest>,
+    Json(decision): Json<Decision>,
 ) -> Result<StatusCode, ApiError> {
     authenticate_approver(&headers, &state.config)?;
-    let decision = match payload {
-        DecisionRequest::Approve { grant } => Decision::Approve { grant },
-        DecisionRequest::Deny => Decision::Deny,
+    approvals::decide(&state.config, &state.store, &id, &decision)
+        .map_err(|_| ApiError::internal())?
+        .map_err(decide_error)?;
+    state.approvals_wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn edit_approval(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(edit): Json<Edit>,
+) -> Result<Json<EditReply>, ApiError> {
+    authenticate_approver(&headers, &state.config)?;
+    approvals::edit(&state, &id, &edit)
+        .await
+        .map_err(|_| ApiError::internal())?
+        .map(Json)
+        .map_err(decide_error)
+}
+
+fn decide_error(err: DecideError) -> ApiError {
+    let (status, message) = match err {
+        DecideError::NotFound => (StatusCode::NOT_FOUND, "not found"),
+        DecideError::AlreadySettled => (StatusCode::CONFLICT, "already settled"),
+        DecideError::Expired => (StatusCode::CONFLICT, "expired"),
+        DecideError::StaleRevision => (StatusCode::CONFLICT, "stale revision"),
+        DecideError::InvalidChoice => (StatusCode::BAD_REQUEST, "invalid choice"),
+        DecideError::NotEditable => (StatusCode::BAD_REQUEST, "not editable"),
+        DecideError::InvalidEdit => (StatusCode::BAD_REQUEST, "invalid edit"),
     };
-    match approvals::decide(&state.config, &state.store, &id, decision)
+    ApiError(status, message.to_string())
+}
+
+async fn list_permissions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Grant>>, ApiError> {
+    authenticate_approver(&headers, &state.config)?;
+    state
+        .permissions
+        .list(None)
+        .map(Json)
+        .map_err(|_| ApiError::internal())
+}
+
+async fn revoke_permission(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    authenticate_approver(&headers, &state.config)?;
+    match state
+        .permissions
+        .revoke(&id)
         .map_err(|_| ApiError::internal())?
     {
-        Ok(()) => {
-            state.approvals_wake.notify_one();
-            Ok(StatusCode::NO_CONTENT)
-        }
-        Err(DecideError::NotFound) => Err(ApiError(StatusCode::NOT_FOUND, "not found".to_string())),
-        Err(DecideError::AlreadySettled) => Err(ApiError(
-            StatusCode::CONFLICT,
-            "already settled".to_string(),
-        )),
-        Err(DecideError::InvalidGrant) => Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "invalid grant".to_string(),
-        )),
+        Some(_) => Ok(StatusCode::NO_CONTENT),
+        None => Err(ApiError(StatusCode::NOT_FOUND, "not found".to_string())),
     }
 }
 

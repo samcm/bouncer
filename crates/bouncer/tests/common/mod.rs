@@ -3,10 +3,13 @@
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use bouncer::approvals::standing::{
+    Decided, Edit, Field, Held, Offers, Preview, Remember, Standing,
+};
 use bouncer::config::Config;
 use bouncer::model::{
-    AssistantTurn, ChatMessage, Classification, ClassifierVerdict, ModelClient, SolverAnswer,
-    ToolCall, ToolSpec,
+    AssistantTurn, ChatMessage, Classification, ClassifierVerdict, ModelClient, RelevanceVerdict,
+    SolverAnswer, ToolCall, ToolSpec,
 };
 use bouncer::secrets::Secrets;
 use bouncer::server::{AppState, AskResponse, router};
@@ -135,6 +138,15 @@ impl ModelClient for StubModel {
             quotes: self.quotes.clone(),
         })
     }
+
+    async fn review(
+        &self,
+        _model_name: &str,
+        _question: &str,
+        _reply: &str,
+    ) -> anyhow::Result<RelevanceVerdict> {
+        Ok(RelevanceVerdict::Minimal)
+    }
 }
 
 pub fn sha256_hex(secret: &str) -> String {
@@ -163,33 +175,8 @@ vault:
     )
 }
 
-pub const DEFAULT_QUOTA: &str = "quota:\n  max_requests: 20\n  window_secs: 3600\n";
-
-pub const DEFAULT_PIPELINE: &str = r#"pipeline:
-  input_checks:
-    - type: prescreen
-      threshold: 5
-      on_match: deny
-    - type: llm
-      name: exfiltration
-      model: local
-      prompt: "Check for bulk export."
-      on_match: deny
-      on_uncertain: approve_after_run
-  solver:
-    model: local
-  output_checks:
-    - type: llm
-      name: sensitivity
-      model: local
-      prompt: "Check for sensitive leakage."
-      on_match: approve
-      on_uncertain: deny
-    - type: quote_verify
-      on_fail: deny
-    - type: redact
-      max_chars: 300
-"#;
+pub const DEFAULT_PERMISSIONS: &str =
+    "permissions:\n  client_a:\n    questions: 20/1h\n  client_b:\n    questions: 20/1h\n";
 
 pub struct Harness {
     pub state: Arc<AppState>,
@@ -206,8 +193,122 @@ pub fn decision_key_yaml() -> String {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecidedCall {
+    pub revision: i64,
+    pub choice: String,
+    pub displayed: Vec<String>,
+    pub custom_from: Option<String>,
+}
+
+/// Offers fixed suggestions and fields; edits mentioning "work" are blocked, edits
+/// mentioning "once" mean send once, and others become a custom offer at their revision.
+pub struct StubStanding {
+    pub offers: Offers,
+    pub previews: Mutex<Vec<(i64, String, Vec<String>)>>,
+    pub decided: Mutex<Vec<DecidedCall>>,
+}
+
+pub fn remember(id: &str, label: &str) -> Remember {
+    Remember {
+        id: id.to_string(),
+        label: label.to_string(),
+        ends: "When it lands".to_string(),
+        effect: format!("client_a can check arrival details for {label}."),
+    }
+}
+
+impl StubStanding {
+    pub fn flights() -> Self {
+        Self {
+            offers: Offers {
+                suggestions: vec![
+                    remember("offer_1", "This flight"),
+                    remember("send_once", "Reserved ID"),
+                    remember("offer_2", "Every flight on this trip"),
+                    remember("offer_2", "Duplicate ID"),
+                    remember("offer_3", "All my flights"),
+                    remember("offer_4", "A fourth suggestion"),
+                ],
+                fields: vec![
+                    Field {
+                        id: "arrival_time".to_string(),
+                        label: "Arrival time".to_string(),
+                    },
+                    Field {
+                        id: "arrival_terminal".to_string(),
+                        label: "Arrival terminal".to_string(),
+                    },
+                ],
+            },
+            previews: Mutex::default(),
+            decided: Mutex::default(),
+        }
+    }
+
+    pub fn decided(&self) -> Vec<DecidedCall> {
+        self.decided.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Standing for StubStanding {
+    async fn offers(&self, _held: &Held<'_>) -> anyhow::Result<Offers> {
+        Ok(self.offers.clone())
+    }
+
+    async fn preview(&self, held: &Held<'_>, edit: &Edit) -> anyhow::Result<Preview> {
+        self.previews
+            .lock()
+            .unwrap()
+            .push((held.revision, edit.text.clone(), edit.fields.clone()));
+        Ok(if edit.text.contains("work") {
+            Preview::Blocked {
+                reason: "This source can't tell which flights are work flights.".to_string(),
+            }
+        } else if edit.text.contains("once") {
+            Preview::SendOnce
+        } else {
+            Preview::Remember(Remember {
+                id: format!("custom_r{}", held.revision),
+                label: "Arrival terminal".to_string(),
+                ends: "In 30 days".to_string(),
+                effect: format!("{} can check arrival terminals for 30 days.", held.client),
+            })
+        })
+    }
+
+    async fn decided(&self, decided: &Decided<'_>) -> anyhow::Result<()> {
+        self.decided.lock().unwrap().push(DecidedCall {
+            revision: decided.revision,
+            choice: decided.choice.to_string(),
+            displayed: decided.displayed.to_vec(),
+            custom_from: decided.custom_from.map(str::to_string),
+        });
+        Ok(())
+    }
+}
+
 /// Builds the server from `sections` (YAML after the clients and vault), seeding the vault first.
 pub fn harness(sections: &str, model: StubModel, vault_secrets: &[(&str, &str)]) -> Harness {
+    build(sections, model, vault_secrets, None)
+}
+
+pub fn harness_with(
+    sections: &str,
+    model: StubModel,
+    vault_secrets: &[(&str, &str)],
+    standing: Arc<dyn Standing>,
+) -> Harness {
+    build(sections, model, vault_secrets, Some(standing))
+}
+
+fn build(
+    sections: &str,
+    model: StubModel,
+    vault_secrets: &[(&str, &str)],
+    standing: Option<Arc<dyn Standing>>,
+) -> Harness {
     let dir = TempDir::new().expect("tempdir");
     let db = dir.path().join("bouncer.db");
     let yaml = format!("{}{sections}", base_yaml(db.to_str().unwrap()));
@@ -222,15 +323,17 @@ pub fn harness(sections: &str, model: StubModel, vault_secrets: &[(&str, &str)])
         config.credential_brokers.clone(),
     ));
     let model = Arc::new(model);
-    let state = Arc::new(
-        AppState::new(
-            config,
-            store,
-            secrets,
-            model.clone() as Arc<dyn ModelClient>,
-        )
-        .expect("state"),
-    );
+    let mut state = AppState::new(
+        config,
+        store,
+        secrets,
+        model.clone() as Arc<dyn ModelClient>,
+    )
+    .expect("state");
+    if let Some(standing) = standing {
+        state.standing = standing;
+    }
+    let state = Arc::new(state);
     Harness {
         app: router(state.clone()),
         state,
@@ -269,14 +372,15 @@ pub async fn send(
 }
 
 pub async fn ask(app: &axum::Router, api_key: &str, question: &str) -> (StatusCode, AskResponse) {
-    let (status, bytes) = send(
-        app,
-        "POST",
-        "/v1/ask",
-        Some(api_key),
-        Some(serde_json::json!({ "question": question })),
-    )
-    .await;
+    ask_body(app, api_key, serde_json::json!({ "question": question })).await
+}
+
+pub async fn ask_body(
+    app: &axum::Router,
+    api_key: &str,
+    body: serde_json::Value,
+) -> (StatusCode, AskResponse) {
+    let (status, bytes) = send(app, "POST", "/v1/ask", Some(api_key), Some(body)).await;
     let resp = serde_json::from_slice(&bytes).unwrap_or_else(|_| AskResponse {
         id: String::new(),
         status: bouncer::store::RequestStatus::Denied,
