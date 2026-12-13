@@ -141,7 +141,6 @@ pub(super) fn insert_grant(
     Ok(())
 }
 
-/// Grants that are neither revoked nor observed ended, optionally for one client and source.
 pub(super) fn open_grants(
     conn: &Connection,
     client: Option<&str>,
@@ -192,27 +191,23 @@ pub(super) fn revoke(conn: &Connection, id: &str, now: i64) -> anyhow::Result<bo
 
 fn grant_from_row(row: &Row<'_>) -> rusqlite::Result<anyhow::Result<StoredGrant>> {
     let rule: String = row.get(2)?;
-    let grant = Grant {
-        id: row.get(0)?,
-        approval_id: row.get(1)?,
-        rule: Rule {
-            client: String::new(),
-            source: String::new(),
-            fields: Default::default(),
-            scope: super::Scope::Source,
-            expiry: super::Expiry::UntilRevoked,
-        },
-        summary: row.get(3)?,
-        created_at: row.get(4)?,
-        last_used_at: row.get(5)?,
-        revoked_at: row.get(6)?,
-        ended_at: row.get(7)?,
-    };
-    let fingerprint: String = row.get(8)?;
+    let (id, approval_id, summary) = (row.get(0)?, row.get(1)?, row.get(3)?);
+    let (created_at, last_used_at, revoked_at, ended_at) =
+        (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?);
+    let fingerprint = row.get(8)?;
     Ok(serde_json::from_str(&rule)
         .context("stored grant rule")
         .map(|rule| StoredGrant {
-            grant: Grant { rule, ..grant },
+            grant: Grant {
+                id,
+                approval_id,
+                rule,
+                summary,
+                created_at,
+                last_used_at,
+                revoked_at,
+                ended_at,
+            },
             fingerprint,
         }))
 }

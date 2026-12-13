@@ -162,7 +162,6 @@ impl SourceConfig {
     }
 }
 
-/// A declared source bound to its HTTP connector.
 pub(super) struct Source {
     pub cfg: SourceConfig,
     connector: HttpConnector,
@@ -184,7 +183,6 @@ impl Source {
         })
     }
 
-    /// Reads a record and returns it only when the owner predicate holds.
     pub async fn fetch(&self, id: &str) -> Result<Value, Unverifiable> {
         if !is_safe_id(id) {
             return Err(Unverifiable::BadRecordId);
@@ -239,7 +237,6 @@ impl Source {
         }
     }
 
-    /// The latest end of the owner's records in a group, read from the declared listing.
     pub async fn group_end(&self, group: &str) -> Result<i64, Unverifiable> {
         let Some(list) = &self.cfg.group_records else {
             return Err(Unverifiable::SourceUnavailable);
@@ -274,9 +271,6 @@ impl Source {
         latest.ok_or(Unverifiable::NotOwner)
     }
 
-    /// Identifies everything that decides what a rule over `fields` reads: the connector and
-    /// where it points, the record and group paths, the owner predicate, and each field's
-    /// pointer. Any change makes rules saved under the old fingerprint unusable.
     pub fn fingerprint(&self, fields: &BTreeSet<String>) -> String {
         let pointers: BTreeMap<&str, Option<&str>> = fields
             .iter()
@@ -332,7 +326,6 @@ fn validate_template(template: &str, placeholder: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Ids substituted into a path: letters, digits, '.', '_', '~', '-', never '.' or '..'.
 pub(super) fn is_safe_id(id: &str) -> bool {
     !id.is_empty()
         && id.chars().count() <= MAX_ID_CHARS
