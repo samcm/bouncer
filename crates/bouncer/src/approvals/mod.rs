@@ -3,10 +3,10 @@ pub mod standing;
 pub mod webhook;
 
 use crate::config::{ApproverConfig, Config};
-use crate::pipeline::{Deps, FALLBACK_ANSWER, run_pipeline};
+use crate::pipeline::FALLBACK_ANSWER;
 use crate::policy::{Disclosure, Release};
 use crate::secrets::Secrets;
-use crate::server::{AppState, settle};
+use crate::server::{AppState, run_request};
 use crate::store::{
     ApprovalKind, ApprovalRecord, ApprovalState, AuditEvent, RequestStatus, Store, StoredPreview,
     now_unix,
@@ -660,11 +660,6 @@ async fn draft(
 }
 
 pub async fn run_worker(state: Arc<AppState>) {
-    match state.store.deny_interrupted_requests(FALLBACK_ANSWER) {
-        Ok(0) => {}
-        Ok(n) => tracing::warn!(count = n, "denied requests interrupted by a restart"),
-        Err(err) => tracing::error!(error = %err, "failed to deny interrupted requests"),
-    }
     let interval = Duration::from_secs(state.config.approvals.poll_secs);
     loop {
         if let Err(err) = tick(&state).await {
@@ -958,25 +953,12 @@ async fn run_after_approval(state: &Arc<AppState>, id: &str, client: &str) -> an
     let question = request
         .question
         .context("approved request has no stored question")?;
-    let outcome = run_pipeline(
-        id,
-        client,
-        &question,
-        &state.pipeline,
-        Deps {
-            model: state.model.as_ref(),
-            connectors: &state.connectors,
-            permissions: &state.permissions,
-        },
-    )
-    .await;
-    settle(
+    run_request(
         state,
         request.id,
         client,
         &question,
         request.purpose.as_deref(),
-        outcome,
     )
     .await?;
     Ok(())

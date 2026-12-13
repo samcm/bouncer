@@ -192,15 +192,22 @@ async fn ask(
     Json(payload): Json<AskRequest>,
 ) -> Result<(StatusCode, Json<AskResponse>), ApiError> {
     let client = authenticate(&headers, &state.config.clients)?;
+    let respond_async = headers
+        .get_all("prefer")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|v| v.trim().eq_ignore_ascii_case("respond-async"));
     let resp = ask_as(
         &state,
         &client.name,
         &payload.question,
         payload.purpose.as_deref(),
+        respond_async,
     )
     .await?;
     let code = match resp.status {
-        RequestStatus::PendingApproval => StatusCode::ACCEPTED,
+        RequestStatus::Processing | RequestStatus::PendingApproval => StatusCode::ACCEPTED,
         RequestStatus::Answered | RequestStatus::Denied => StatusCode::OK,
     };
     Ok((code, Json(resp)))
@@ -211,6 +218,7 @@ pub async fn ask_as(
     client_name: &str,
     question: &str,
     purpose: Option<&str>,
+    respond_async: bool,
 ) -> Result<AskResponse, ApiError> {
     let cfg = &state.config;
     let Some(client) = cfg.clients.iter().find(|c| c.name == client_name) else {
@@ -261,9 +269,48 @@ pub async fn ask_as(
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, message));
     }
 
+    if respond_async {
+        let response = AskResponse {
+            id: id.clone(),
+            status: RequestStatus::Processing,
+            answer: None,
+            reason: None,
+        };
+        let state = state.clone();
+        let client = client.name.clone();
+        let question = question.to_owned();
+        let purpose = purpose.map(str::to_owned);
+        tokio::spawn(async move {
+            if run_request(&state, id.clone(), &client, &question, purpose.as_deref())
+                .await
+                .is_err()
+            {
+                tracing::error!(request = %id, "background request failed");
+                let _ = state.store.finish_request(
+                    &id,
+                    RequestStatus::Denied,
+                    Some(FALLBACK_ANSWER),
+                    Some("request_failed"),
+                );
+            }
+        });
+        return Ok(response);
+    }
+    run_request(state, id, &client.name, question, purpose)
+        .await
+        .map_err(|_| ApiError::internal())
+}
+
+pub(crate) async fn run_request(
+    state: &AppState,
+    id: String,
+    client: &str,
+    question: &str,
+    purpose: Option<&str>,
+) -> anyhow::Result<AskResponse> {
     let outcome = run_pipeline(
         &id,
-        &client.name,
+        client,
         question,
         &state.pipeline,
         Deps {
@@ -273,19 +320,6 @@ pub async fn ask_as(
         },
     )
     .await;
-    settle(state, id, &client.name, question, purpose, outcome)
-        .await
-        .map_err(|_| ApiError::internal())
-}
-
-pub(crate) async fn settle(
-    state: &AppState,
-    id: String,
-    client: &str,
-    question: &str,
-    purpose: Option<&str>,
-    outcome: PipelineOutcome,
-) -> anyhow::Result<AskResponse> {
     let outcome = gate_release(state, &id, client, outcome).await;
     for event in &outcome.audit_events {
         state.store.record_audit(event)?;

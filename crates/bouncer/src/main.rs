@@ -2,6 +2,7 @@ use anyhow::{Context, bail};
 use bouncer::approvals::{self, DecideError};
 use bouncer::config::{Config, PipelineConfig};
 use bouncer::model::OpenAiModelClient;
+use bouncer::pipeline::FALLBACK_ANSWER;
 use bouncer::server::{AppState, build_secrets, router};
 use bouncer::store::{ApprovalKind, Store};
 use bouncer::vault::Vault;
@@ -169,10 +170,17 @@ async fn serve(config: PathBuf) -> anyhow::Result<()> {
     let secrets = build_secrets(&cfg, &store)?;
     let model = Arc::new(OpenAiModelClient::new(cfg.models.clone(), secrets.clone())?);
     let state = Arc::new(AppState::new(cfg, store, secrets, model)?);
-    tokio::spawn(approvals::run_worker(state.clone()));
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("failed to bind {listen}"))?;
+    let interrupted = state.store.deny_interrupted_requests(FALLBACK_ANSWER)?;
+    if interrupted > 0 {
+        tracing::warn!(
+            count = interrupted,
+            "denied requests interrupted by a restart"
+        );
+    }
+    tokio::spawn(approvals::run_worker(state.clone()));
     tracing::info!(%listen, "bouncer listening");
     axum::serve(listener, router(state))
         .await

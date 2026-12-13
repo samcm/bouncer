@@ -144,7 +144,14 @@ impl ServerHandler for Facade {
                     })
                     .transpose()?;
                 Ok(reply(
-                    ask_as(&self.state, &client, &arg("question")?, purpose.as_deref()).await,
+                    ask_as(
+                        &self.state,
+                        &client,
+                        &arg("question")?,
+                        purpose.as_deref(),
+                        false,
+                    )
+                    .await,
                 ))
             }
             GET_REQUEST => Ok(reply(request_as(&self.state, &client, &arg("id")?))),

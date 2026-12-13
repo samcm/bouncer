@@ -15,6 +15,7 @@ const SCHEMA_VERSION: i64 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestStatus {
+    Processing,
     Answered,
     Denied,
     PendingApproval,
@@ -23,6 +24,7 @@ pub enum RequestStatus {
 impl RequestStatus {
     fn as_str(self) -> &'static str {
         match self {
+            Self::Processing => "processing",
             Self::Answered => "answered",
             Self::Denied => "denied",
             Self::PendingApproval => "pending_approval",
@@ -31,6 +33,7 @@ impl RequestStatus {
 
     fn parse(raw: &str) -> anyhow::Result<Self> {
         match raw {
+            "processing" => Ok(Self::Processing),
             "answered" => Ok(Self::Answered),
             "denied" => Ok(Self::Denied),
             "pending_approval" => Ok(Self::PendingApproval),
@@ -272,8 +275,8 @@ impl Store {
         let now = now_unix();
         let cutoff = now.saturating_sub(i64::try_from(rate.window_secs)?);
         let inserted = self.conn().execute(
-            "INSERT INTO requests (id, client, status, reason, created_at, updated_at)
-             SELECT ?1, ?2, 'denied', 'request_interrupted', ?3, ?3
+            "INSERT INTO requests (id, client, status, created_at, updated_at)
+             SELECT ?1, ?2, 'processing', ?3, ?3
              WHERE (SELECT COUNT(*) FROM requests WHERE client = ?2 AND created_at > ?4)
                  < ?5 + (SELECT COALESCE(SUM(extra_requests), 0) FROM quota_grants
                          WHERE client = ?2 AND expires_at > ?3)",
@@ -341,9 +344,11 @@ impl Store {
 
     pub fn deny_interrupted_requests(&self, answer: &str) -> anyhow::Result<usize> {
         Ok(self.conn().execute(
-            "UPDATE requests SET status = 'denied', answer = ?1, reason = 'approval_interrupted', question = NULL, purpose = NULL, held_answer = NULL, proof_json = NULL, updated_at = ?2
-             WHERE status = 'pending_approval'
-               AND id NOT IN (SELECT request_id FROM approvals WHERE request_id IS NOT NULL AND applied = 0)",
+            "UPDATE requests SET status = 'denied', answer = ?1,
+                 reason = CASE status WHEN 'processing' THEN 'request_interrupted' ELSE 'approval_interrupted' END,
+                 question = NULL, purpose = NULL, held_answer = NULL, proof_json = NULL, updated_at = ?2
+             WHERE status = 'processing' OR (status = 'pending_approval'
+               AND id NOT IN (SELECT request_id FROM approvals WHERE request_id IS NOT NULL AND applied = 0))",
             params![answer, now_unix()],
         )?)
     }

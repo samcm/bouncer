@@ -276,7 +276,7 @@ async fn denied_hold_answers_dunno() {
 }
 
 #[tokio::test]
-async fn a_question_uses_quota_while_the_lookup_is_in_flight() {
+async fn async_questions_can_be_polled_and_use_quota_while_the_lookup_is_in_flight() {
     let started = Arc::new(tokio::sync::Notify::new());
     let unblock = Arc::new(tokio::sync::Notify::new());
     let wait = {
@@ -295,21 +295,69 @@ async fn a_question_uses_quota_while_the_lookup_is_in_flight() {
         .push(("data__request".into(), json!({"path":"/wait"}).to_string()));
     let h = harness(
         &format!(
-            "permissions:\n  client_a: {{questions: 1/1h}}\nconnectors:\n  - type: http\n    name: data\n    base_url: {url}\n    allowed_paths: [/wait]\n"
+            "permissions:\n  client_a: {{questions: 1/1h, review: always}}\nconnectors:\n  - type: http\n    name: data\n    base_url: {url}\n    allowed_paths: [/wait]\n"
         ),
         model,
         &[],
     );
-    let app = h.app.clone();
-    let first = tokio::spawn(async move { ask(&app, KEY_A, "First?").await });
+    let api = spawn_server(h.app.clone()).await;
     let within = std::time::Duration::from_secs(3);
+    let http = reqwest::Client::new();
+    let submit = |question| {
+        http.post(format!("{api}/v1/ask"))
+            .header("x-api-key", KEY_A)
+            .header("Prefer", "respond-async")
+            .timeout(within)
+            .json(&json!({"question":question, "purpose":"Status update"}))
+            .send()
+    };
+    assert_eq!(submit("").await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let first = submit("First?").await.unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let body: Value = first.json().await.unwrap();
+    let id = body["id"].as_str().unwrap();
+    assert_eq!(body, json!({"id":id, "status":"processing"}));
     tokio::time::timeout(within, started.notified())
         .await
         .unwrap();
-    let second = tokio::time::timeout(within, ask(&h.app, KEY_A, "Second?")).await;
+    let pending = get_request(&h.app, KEY_A, id).await;
+    assert_eq!(serde_json::to_value(pending).unwrap(), body);
+    assert_eq!(
+        send(
+            &h.app,
+            "GET",
+            &format!("/v1/requests/{id}"),
+            Some(KEY_B),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        submit("Second?").await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
     unblock.notify_one();
-    assert_eq!(second.unwrap().0, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    let held = wait_for_status(&h.app, KEY_A, id, RequestStatus::PendingApproval).await;
+    assert_eq!(held.answer, None);
+    tick(&h.state).await.unwrap();
+    let approval = h.state.store.pending_approvals().unwrap().remove(0);
+    let ticket = approvals::ticket(&h.state.config, &h.state.store, &approval).unwrap();
+    assert_eq!(ticket.purpose.as_deref(), Some("Status update"));
+    approvals::decide(
+        &h.state.config,
+        &h.state.store,
+        &approval.id,
+        &decision(1, "send_once", &["send_once", "deny"]),
+    )
+    .unwrap()
+    .unwrap();
+    tick(&h.state).await.unwrap();
+    assert_eq!(
+        get_request(&h.app, KEY_A, id).await.answer.as_deref(),
+        Some("done")
+    );
 }
 
 #[tokio::test]
@@ -912,6 +960,7 @@ async fn review_mode_decides_whether_the_owner_is_asked() {
         assert_eq!(resp.reason.as_deref(), reason, "{case}");
         let pending = h.state.store.pending_approvals().unwrap();
         match status {
+            RequestStatus::Processing => panic!("synchronous request still processing: {case}"),
             RequestStatus::Answered => {
                 assert_eq!(code, StatusCode::OK, "{case}");
                 assert_eq!(resp.answer.as_deref(), Some("Tuesday at 3pm"), "{case}");
@@ -933,6 +982,7 @@ async fn review_mode_decides_whether_the_owner_is_asked() {
                 .get("policy_release")
                 .map(String::as_str),
             Some(match status {
+                RequestStatus::Processing => unreachable!(),
                 RequestStatus::Answered => "send",
                 RequestStatus::PendingApproval => "ask_owner",
                 RequestStatus::Denied => "withhold",
