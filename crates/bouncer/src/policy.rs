@@ -153,7 +153,7 @@ impl Policy {
                     RestrictedExpression::new_string(
                         review
                             .copied()
-                            .unwrap_or(Review::Never)
+                            .unwrap_or(Review::Always)
                             .as_str()
                             .to_string(),
                     ),
@@ -203,14 +203,11 @@ clients:
     api_key_sha256: "0000000000000000000000000000000000000000000000000000000000000001"
   - name: always
     api_key_sha256: "0000000000000000000000000000000000000000000000000000000000000002"
-  - name: never
-    api_key_sha256: "0000000000000000000000000000000000000000000000000000000000000003"
   - name: unlisted
     api_key_sha256: "0000000000000000000000000000000000000000000000000000000000000004"
 permissions:
   flagged: {questions: 5/24h, review: flagged}
   always: {questions: 5/24h, review: always}
-  never: {questions: 5/24h, review: never}
 limits:
   answer_chars: 10
 "#,
@@ -237,7 +234,7 @@ limits:
         let fields = BTreeSet::from(["arrival_terminal".to_string()]);
         assert!(p.allows_standing("flagged", "flights", &fields));
         assert!(!p.allows_standing("flagged", "flights", &BTreeSet::new()));
-        for client in ["always", "never", "unlisted", "nobody"] {
+        for client in ["always", "unlisted", "nobody"] {
             assert!(!p.allows_standing(client, "flights", &fields), "{client}");
         }
     }
@@ -284,16 +281,8 @@ limits:
             Release::AskOwner
         );
         assert_eq!(
-            release(&p, "never", "ok", (true, false, true)),
-            Release::Withhold
-        );
-        assert_eq!(
             release(&p, "always", "ok", (true, true, false)),
             Release::Send
-        );
-        assert_eq!(
-            release(&p, "never", "ok", (true, true, false)),
-            Release::Withhold
         );
     }
 }

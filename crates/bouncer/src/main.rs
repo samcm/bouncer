@@ -2,7 +2,6 @@ use anyhow::{Context, bail};
 use bouncer::approvals::{self, DecideError};
 use bouncer::config::{Config, PipelineConfig};
 use bouncer::model::OpenAiModelClient;
-use bouncer::pipeline::FALLBACK_ANSWER;
 use bouncer::server::{AppState, build_secrets, router};
 use bouncer::store::{ApprovalKind, Store};
 use bouncer::vault::Vault;
@@ -173,11 +172,11 @@ async fn serve(config: PathBuf) -> anyhow::Result<()> {
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("failed to bind {listen}"))?;
-    let interrupted = state.store.deny_interrupted_requests(FALLBACK_ANSWER)?;
+    let interrupted = approvals::hold_interrupted_requests(&state)?;
     if interrupted > 0 {
         tracing::warn!(
             count = interrupted,
-            "denied requests interrupted by a restart"
+            "asked the owner to retry requests interrupted by a restart"
         );
     }
     tokio::spawn(approvals::run_worker(state.clone()));

@@ -273,16 +273,18 @@ impl Store {
         id: &str,
         client: &str,
         rate: Rate,
+        question: &str,
+        purpose: Option<&str>,
     ) -> anyhow::Result<bool> {
         let now = now_unix();
         let cutoff = now.saturating_sub(i64::try_from(rate.window_secs)?);
         let inserted = self.conn().execute(
-            "INSERT INTO requests (id, client, status, created_at, updated_at)
-             SELECT ?1, ?2, 'processing', ?3, ?3
+            "INSERT INTO requests (id, client, status, created_at, updated_at, question, purpose)
+             SELECT ?1, ?2, 'processing', ?3, ?3, ?6, ?7
              WHERE (SELECT COUNT(*) FROM requests WHERE client = ?2 AND created_at > ?4)
                  < ?5 + (SELECT COALESCE(SUM(extra_requests), 0) FROM quota_grants
                          WHERE client = ?2 AND expires_at > ?3)",
-            params![id, client, now, cutoff, rate.count],
+            params![id, client, now, cutoff, rate.count, question, purpose],
         )?;
         Ok(inserted == 1)
     }
@@ -325,8 +327,6 @@ impl Store {
     pub(crate) fn hold_request(
         &self,
         id: &str,
-        question: &str,
-        purpose: Option<&str>,
         held_answer: Option<&str>,
         proof: Option<Proof>,
         approval: &ApprovalRecord,
@@ -334,25 +334,23 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
-            "UPDATE requests SET status = 'pending_approval', answer = NULL, reason = ?2, held_answer = ?3, updated_at = ?4,
-                 question = ?5, purpose = ?6, proof_json = ?7
+            "UPDATE requests SET status = 'pending_approval', answer = NULL, reason = ?2, held_answer = ?3, updated_at = ?4, proof_json = ?5
              WHERE id = ?1",
-            params![id, approval.reason, held_answer, now_unix(), question, purpose, proof.map(|p| serde_json::to_string(&p)).transpose()?],
+            params![id, approval.reason, held_answer, now_unix(), proof.map(|p| serde_json::to_string(&p)).transpose()?],
         )?;
         insert_approval(&tx, approval)?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn deny_interrupted_requests(&self, answer: &str) -> anyhow::Result<usize> {
-        Ok(self.conn().execute(
-            "UPDATE requests SET status = 'denied', answer = ?1,
-                 reason = CASE status WHEN 'processing' THEN 'request_interrupted' ELSE 'approval_interrupted' END,
-                 question = NULL, purpose = NULL, held_answer = NULL, proof_json = NULL, updated_at = ?2
-             WHERE status = 'processing' OR (status = 'pending_approval'
+    pub(crate) fn interrupted_requests(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, client FROM requests WHERE status = 'processing' OR (status = 'pending_approval'
                AND id NOT IN (SELECT request_id FROM approvals WHERE request_id IS NOT NULL AND applied = 0))",
-            params![answer, now_unix()],
-        )?)
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn insert_approval(&self, approval: &ApprovalRecord) -> anyhow::Result<()> {

@@ -17,15 +17,14 @@ permit (principal is Client, action == Action::"receive", resource is Answer)
 when { principal.review != "always" && !resource.flagged };
 
 permit (principal is Client, action == Action::"receive", resource is Answer)
-when { context.approved && principal.review != "never" };
+when { context.approved };
 
 permit (principal is Client, action == Action::"receive", resource is Answer)
 when { context.granted && principal.review == "flagged" };
 
 permit (principal is Client, action == Action::"requestConsent", resource is Answer)
 when {
-  principal.review == "always" ||
-  (principal.review == "flagged" && resource.flagged)
+  principal.review == "always" || resource.flagged
 };
 
 permit (principal is Client, action == Action::"holdStanding", resource is Source)

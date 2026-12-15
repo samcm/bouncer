@@ -178,14 +178,17 @@ fn disclosure_body(ticket: &Ticket) -> anyhow::Result<Value> {
 
 fn generic_body(ticket: &Ticket) -> anyhow::Result<Value> {
     let (summary, detail) = match ticket.kind {
-        ApprovalKind::Run => ("Agent question waiting", "is waiting to ask a question"),
-        ApprovalKind::Quota => ("Agent wants more requests", "has used its request quota"),
+        ApprovalKind::Run => ("Bouncer couldn't answer", reason_text(&ticket.reason)),
+        ApprovalKind::Quota => (
+            "Agent wants more requests",
+            format!("{} has used its request quota", ticket.client),
+        ),
         ApprovalKind::Release => bail!("a held answer goes out only as a disclosure"),
     };
     let options: Vec<&str> = ticket.choices.iter().map(|c| c.label.as_str()).collect();
     let mut body = json!({
         "summary": summary,
-        "detail": line(&format!("{} {detail}", ticket.client), DETAIL_MAX, false),
+        "detail": line(&detail, DETAIL_MAX, false),
         "options": options,
         "expires": expires(ticket)?,
     });

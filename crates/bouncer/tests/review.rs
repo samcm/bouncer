@@ -252,7 +252,7 @@ async fn an_oversharing_reply_gets_one_fresh_tool_free_repair_that_is_checked_ag
 }
 
 #[tokio::test]
-async fn release_fails_closed_on_any_unresolved_review() {
+async fn unresolved_reviews_go_to_the_owner() {
     let overshare = answer("Tuesday at 3pm with Dr Kim", &[QUOTE]);
     let cases = [
         (
@@ -317,9 +317,9 @@ async fn release_fails_closed_on_any_unresolved_review() {
 
     for (answers, reviews, reason, review_calls) in cases {
         let run = ask_with(&answers, &reviews).await;
-        assert_eq!(run.resp.status, RequestStatus::Denied, "{reason}");
+        assert_eq!(run.resp.status, RequestStatus::PendingApproval, "{reason}");
         assert_eq!(run.resp.reason.as_deref(), Some(reason));
-        assert_eq!(run.resp.answer.as_deref(), Some("Dunno"), "{reason}");
+        assert_eq!(run.resp.answer, None, "{reason}");
         assert_eq!(
             run.of_kind("bouncer_review").len(),
             review_calls,

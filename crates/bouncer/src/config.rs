@@ -100,8 +100,6 @@ pub enum Review {
     /// Answers the consent check flags wait for the owner; the rest go out.
     #[default]
     Flagged,
-    /// Answers the consent check flags are withheld; the rest go out.
-    Never,
 }
 
 impl Review {
@@ -109,7 +107,6 @@ impl Review {
         match self {
             Self::Always => "always",
             Self::Flagged => "flagged",
-            Self::Never => "never",
         }
     }
 }
@@ -991,10 +988,14 @@ permissions:
                 .is_err()
         );
         assert!(Config::from_yaml(&base.replace("5/24h", "0/24h")).is_err());
-        assert!(
-            Config::from_yaml(&base.replace("5/24h\n", "5/24h\n    review: sometimes\n")).is_err()
-        );
-        assert!(Config::from_yaml(&base.replace("5/24h\n", "5/24h\n    review: never\n")).is_ok());
+        for review in ["sometimes", "never"] {
+            assert!(
+                Config::from_yaml(
+                    &base.replace("5/24h\n", &format!("5/24h\n    review: {review}\n"))
+                )
+                .is_err()
+            );
+        }
         assert!(
             Config::from_yaml(&base.replace(
                 "permissions:\n  agent:\n    questions: 5/24h\n",

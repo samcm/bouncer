@@ -325,7 +325,7 @@ pub(crate) async fn ask_as(
     let store = &state.store;
     let id = Uuid::now_v7().to_string();
     if !store
-        .reserve_request(&id, client_name, permissions.questions)
+        .reserve_request(&id, client_name, permissions.questions, question, purpose)
         .map_err(|_| ApiError::internal())?
     {
         let mut message = "quota exceeded".to_string();
@@ -353,9 +353,8 @@ pub(crate) async fn ask_as(
         let state = state.clone();
         let client = client_name.to_owned();
         let question = question.to_owned();
-        let purpose = purpose.map(str::to_owned);
         tokio::spawn(async move {
-            if run_request(&state, id.clone(), &client, &question, purpose.as_deref())
+            if run_request(&state, id.clone(), &client, &question, false)
                 .await
                 .is_err()
             {
@@ -370,7 +369,7 @@ pub(crate) async fn ask_as(
         });
         return Ok(response);
     }
-    run_request(state, id, client_name, question, purpose)
+    run_request(state, id, client_name, question, false)
         .await
         .map_err(|_| ApiError::internal())
 }
@@ -380,12 +379,13 @@ pub(crate) async fn run_request(
     id: String,
     client: &str,
     question: &str,
-    purpose: Option<&str>,
+    owner_approved: bool,
 ) -> anyhow::Result<AskResponse> {
     let outcome = run_pipeline(
         &id,
         client,
         question,
+        owner_approved,
         &state.pipeline,
         Deps {
             model: state.model.as_ref(),
@@ -408,8 +408,6 @@ pub(crate) async fn run_request(
         );
         state.store.hold_request(
             &id,
-            question,
-            purpose,
             outcome.held_answer.as_deref(),
             outcome.disclosure.map(|d| d.proof()),
             &approval,
@@ -438,7 +436,7 @@ async fn gate_release(
     client: &str,
     mut outcome: PipelineOutcome,
 ) -> PipelineOutcome {
-    if outcome.status == RequestStatus::Denied {
+    if outcome.approval == Some(ApprovalKind::Run) {
         return outcome;
     }
     let flagged = outcome.approval.is_some();
@@ -482,10 +480,10 @@ async fn gate_release(
             "ask_owner"
         }
         Release::Withhold => {
-            outcome.status = RequestStatus::Denied;
-            outcome.answer = Some(FALLBACK_ANSWER.to_string());
+            outcome.status = RequestStatus::PendingApproval;
             outcome.reason = Some("policy_withheld".to_string());
-            outcome.approval = None;
+            outcome.approval = Some(ApprovalKind::Run);
+            outcome.disclosure = None;
             "withhold"
         }
     };

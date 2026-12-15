@@ -321,8 +321,10 @@ pub fn choices(
         ApprovalKind::Run => vec![choice(
             RUN,
             ChoiceKind::Run,
-            "Run",
-            format!("Look up an answer for {client}. Bouncer checks it again before sending."),
+            "Try again",
+            format!(
+                "Look up an answer for {client} again without screening the question. Bouncer checks the answer before sending it."
+            ),
         )],
         ApprovalKind::Quota => cfg
             .quota_grants(client)
@@ -377,9 +379,32 @@ pub fn reason_text(code: &str) -> String {
         Some(("output_check", name)) => {
             format!("The {} check flagged the answer.", name.replace('_', " "))
         }
+        Some(("output_check_error", name)) => {
+            format!(
+                "The {} check couldn't run on the answer.",
+                name.replace('_', " ")
+            )
+        }
         _ => match code {
             "quote_verify_failed" => "The answer's quotes didn't match its sources.",
             "input_prescreen" => "The question matched the injection pre-screen.",
+            "item_prescreen" => "A source matched the injection pre-screen, so Bouncer stopped.",
+            "solver_error" => "Bouncer couldn't finish looking up an answer.",
+            "canary_leak" => {
+                "The answer repeated Bouncer's internal token, so a source may have steered it."
+            }
+            "review_error" => "The review of the answer couldn't run.",
+            "review_uncertain" => {
+                "The review couldn't tell whether the answer shares more than the question needs."
+            }
+            "review_overshare" => {
+                "The answer still shares more than the question needs after a rewrite."
+            }
+            "repair_error" => {
+                "The answer shares more than the question needs, and the rewrite failed."
+            }
+            "policy_withheld" => "The answer is empty or longer than this client may receive.",
+            "request_interrupted" => "Bouncer restarted before it finished this question.",
             "source_consent" => {
                 "This answer uses a protected source. No current permission covers this reply."
             }
@@ -953,13 +978,22 @@ async fn run_after_approval(state: &Arc<AppState>, id: &str, client: &str) -> an
     let question = request
         .question
         .context("approved request has no stored question")?;
-    run_request(
-        state,
-        request.id,
-        client,
-        &question,
-        request.purpose.as_deref(),
-    )
-    .await?;
+    run_request(state, request.id, client, &question, true).await?;
     Ok(())
+}
+
+/// Asks the owner to retry every request a restart interrupted. Returns how many.
+pub fn hold_interrupted_requests(state: &AppState) -> anyhow::Result<usize> {
+    let interrupted = state.store.interrupted_requests()?;
+    for (id, client) in &interrupted {
+        let approval = new_approval(
+            &state.config,
+            Some(id),
+            client,
+            ApprovalKind::Run,
+            "request_interrupted",
+        );
+        state.store.hold_request(id, None, None, &approval)?;
+    }
+    Ok(interrupted.len())
 }

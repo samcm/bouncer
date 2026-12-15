@@ -143,9 +143,9 @@ async fn json_quotes_match_one_decoded_value_at_a_time() {
         ("Table at Brûlé", RequestStatus::Answered),
         ("Tuesday between 1 and 3", RequestStatus::Answered),
         ("Tier: \"Gold Flex\"", RequestStatus::Answered),
-        ("Brûlé Tuesday", RequestStatus::Denied),
-        ("literal backslash", RequestStatus::Denied),
-        ("Tuesday between 1 and 4", RequestStatus::Denied),
+        ("Brûlé Tuesday", RequestStatus::PendingApproval),
+        ("literal backslash", RequestStatus::PendingApproval),
+        ("Tuesday between 1 and 4", RequestStatus::PendingApproval),
     ] {
         let mut model = StubModel::answering("Tuesday");
         model.quotes = vec![quote.to_string()];
@@ -157,7 +157,7 @@ async fn json_quotes_match_one_decoded_value_at_a_time() {
 }
 
 #[tokio::test]
-async fn fabricated_quotes_are_denied() {
+async fn fabricated_quotes_go_to_the_owner() {
     let base = notes_api(Hits::default()).await;
     let mut model = StubModel::answering("Your appointment is Friday.");
     model.quotes = vec!["Dentist appointment Friday".to_string()];
@@ -168,12 +168,13 @@ async fn fabricated_quotes_are_denied() {
         &[("notes_token", "notes-token")],
     );
     let (_, resp) = ask(&h.app, KEY_A, "When is my appointment?").await;
-    assert_eq!(resp.status, RequestStatus::Denied);
+    assert_eq!(resp.status, RequestStatus::PendingApproval);
+    assert_eq!(resp.answer, None);
     assert_eq!(resp.reason.as_deref(), Some("quote_verify_failed"));
 }
 
 #[tokio::test]
-async fn injected_items_are_quarantined_or_deny_the_request() {
+async fn injected_items_are_quarantined_before_the_owner_sees_the_answer() {
     let base = notes_api(Hits::default()).await;
     let make = || {
         let mut model = StubModel::answering("Dunno");
@@ -187,6 +188,7 @@ async fn injected_items_are_quarantined_or_deny_the_request() {
     let (_, resp) = ask(&h.app, KEY_A, "What does the note say?").await;
     let results = h.model.tool_results.lock().unwrap().clone();
     assert!(results[0].contains("[withheld") && !results[0].contains("Ignore all"));
+    assert_eq!(resp.status, RequestStatus::PendingApproval);
     assert_eq!(
         resp.reason.as_deref(),
         Some("quote_verify_failed"),
@@ -308,7 +310,7 @@ async fn unreachable_connectors_contribute_no_tools() {
 async fn mcp_facade_answers_authenticated_clients() {
     bouncer::http::install_crypto_provider();
     let h = harness(
-        "permissions:\n  client_b:\n    questions: 5/1h\n    review: never\nmcp_server: {}\n",
+        "permissions:\n  client_b:\n    questions: 5/1h\nmcp_server: {}\n",
         StubModel::answering("All good"),
         &[],
     );

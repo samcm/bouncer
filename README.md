@@ -10,7 +10,7 @@ External AI agents can act on the world, which makes giving them direct OAuth to
 
 ## How it works
 
-Bouncer authenticates each client, checks its permissions and quota, and screens the question. A local reader then answers it from allowlisted read-only connectors: MCP servers or URL-fenced HTTP endpoints. Bouncer screens every retrieved item, verifies quotes, and redacts the reply before a built-in [Cedar](https://www.cedarpolicy.com) policy decides whether the reply goes out, waits for the owner's consent, or is withheld. You set preferences, permissions, and limits; the stages and their order are fixed.
+Bouncer authenticates each client, checks its permissions and quota, and screens the question. A local reader then answers it from allowlisted read-only connectors: MCP servers or URL-fenced HTTP endpoints. Bouncer screens every retrieved item, verifies quotes, and redacts the reply before a built-in [Cedar](https://www.cedarpolicy.com) policy decides whether the reply goes out or waits for the owner's consent. Bouncer never refuses on its own: when a check fails, the owner decides. You set preferences, permissions, and limits; the stages and their order are fixed.
 
 Every stage fails closed on error or timeout. Audit logs store metadata and counts only—never questions, answers, or source bodies.
 

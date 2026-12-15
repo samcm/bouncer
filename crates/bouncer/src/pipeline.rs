@@ -97,12 +97,12 @@ impl Audit {
         }
     }
 
-    fn deny(self, reason: impl Into<String>) -> PipelineOutcome {
-        self.finish(
-            RequestStatus::Denied,
-            Some(FALLBACK_ANSWER.to_string()),
-            Some(reason.into()),
-        )
+    fn retry(self, reason: &str) -> PipelineOutcome {
+        self.hold(ApprovalKind::Run, reason.to_string(), None)
+    }
+
+    fn unchecked(self, reason: &str, answer: String) -> PipelineOutcome {
+        self.hold(ApprovalKind::Release, reason.to_string(), Some(answer))
     }
 
     fn hold(
@@ -139,21 +139,24 @@ pub async fn run_pipeline(
     request_id: &str,
     client: &str,
     question: &str,
+    owner_approved: bool,
     cfg: &PipelineConfig,
     deps: Deps<'_>,
 ) -> PipelineOutcome {
     let mut audit = Audit::new(request_id, client);
-    let started = Instant::now();
-    let screen = prescreen(question, &PrescreenConfig::default());
-    let matched = screen.decision == PrescreenDecision::Quarantine;
-    audit.push(
-        "input_prescreen",
-        if matched { "match" } else { "allow" },
-        screen.matched_rules.first().map(|r| format!("{r:?}")),
-        Some(started),
-    );
-    if matched {
-        return audit.deny("input_prescreen");
+    if !owner_approved {
+        let started = Instant::now();
+        let screen = prescreen(question, &PrescreenConfig::default());
+        let matched = screen.decision == PrescreenDecision::Quarantine;
+        audit.push(
+            "input_prescreen",
+            if matched { "match" } else { "allow" },
+            screen.matched_rules.first().map(|r| format!("{r:?}")),
+            Some(started),
+        );
+        if matched {
+            return audit.retry("input_prescreen");
+        }
     }
 
     let canary = Canary::generate();
@@ -170,11 +173,11 @@ pub async fn run_pipeline(
         }
         Ok(Err(SolveFailure::ItemDenied)) => {
             audit.push("solver", "item_denied", None, Some(solver_started));
-            return audit.deny("item_prescreen");
+            return audit.retry("item_prescreen");
         }
         Ok(Err(SolveFailure::Error)) | Err(_) => {
             audit.push("solver", "error_fail_closed", None, Some(solver_started));
-            return audit.deny("solver_error");
+            return audit.retry("solver_error");
         }
     };
 
@@ -194,8 +197,11 @@ async fn release(
         let checked =
             match check_candidate(&mut audit, question, cfg, deps, canary, &candidate).await {
                 Ok(checked) => checked,
-                Err(reason) => return audit.deny(reason),
+                Err(reason) => return audit.retry(reason),
             };
+        if let Some(Hold::Unchecked(reason)) = checked.hold {
+            return audit.unchecked(reason, checked.outgoing);
+        }
 
         let started = Instant::now();
         let verdict = deps
@@ -211,20 +217,26 @@ async fn release(
             Some(started),
         );
         match verdict {
-            Err(_) => return audit.deny("review_error"),
-            Ok(RelevanceVerdict::Uncertain) => return audit.deny("review_uncertain"),
-            Ok(RelevanceVerdict::Overshares) if repaired => return audit.deny("review_overshare"),
+            Err(_) => return audit.unchecked("review_error", checked.outgoing),
+            Ok(RelevanceVerdict::Uncertain) => {
+                return audit.unchecked("review_uncertain", checked.outgoing);
+            }
+            Ok(RelevanceVerdict::Overshares) if repaired => {
+                return audit.unchecked("review_overshare", checked.outgoing);
+            }
             Ok(RelevanceVerdict::Minimal) => {
                 let disclosure = candidate
                     .disclosure
                     .filter(|d| d.text() == checked.outgoing);
-                let source_hold = candidate
-                    .requires_consent
-                    .then(|| "source_consent".to_string());
-                let mut outcome = match source_hold.or(checked.hold) {
-                    Some(reason) => {
-                        audit.hold(ApprovalKind::Release, reason, Some(checked.outgoing))
-                    }
+                let source_hold = candidate.requires_consent.then_some("source_consent");
+                let consent_hold =
+                    matches!(checked.hold, Some(Hold::Consent)).then_some("output_check:consent");
+                let mut outcome = match source_hold.or(consent_hold) {
+                    Some(reason) => audit.hold(
+                        ApprovalKind::Release,
+                        reason.to_string(),
+                        Some(checked.outgoing),
+                    ),
                     None => audit.finish(RequestStatus::Answered, Some(checked.outgoing), None),
                 };
                 outcome.disclosure = disclosure;
@@ -244,7 +256,7 @@ async fn release(
                 .await;
                 let Ok(rewrite) = rewrite else {
                     audit.push("repair", "error_fail_closed", None, Some(started));
-                    return audit.deny("repair_error");
+                    return audit.unchecked("repair_error", checked.outgoing);
                 };
                 audit.push("repair", "ok", None, Some(started));
                 candidate = SolverDraft {
@@ -258,9 +270,14 @@ async fn release(
     }
 }
 
+enum Hold {
+    Consent,
+    Unchecked(&'static str),
+}
+
 struct Checked {
     outgoing: String,
-    hold: Option<String>,
+    hold: Option<Hold>,
 }
 
 async fn check_candidate(
@@ -270,10 +287,10 @@ async fn check_candidate(
     deps: Deps<'_>,
     canary: &Canary,
     candidate: &SolverDraft,
-) -> Result<Checked, String> {
+) -> Result<Checked, &'static str> {
     if canary.leaked_in(&candidate.answer) || candidate.quotes.iter().any(|q| canary.leaked_in(q)) {
         audit.push("output_canary", "leaked", Some("canary".to_string()), None);
-        return Err("canary_leak".to_string());
+        return Err("canary_leak");
     }
 
     let started = Instant::now();
@@ -284,30 +301,33 @@ async fn check_candidate(
         None,
         Some(started),
     );
-    if !quotes.verified {
-        return Err("quote_verify_failed".to_string());
-    }
 
-    let started = Instant::now();
-    let payload = format!(
-        "<<question>>\n{question}\n<</question>>\n<<answer>>\n{}\n<</answer>>",
-        candidate.answer
-    );
-    let classification = deps
-        .model
-        .classify(&cfg.solver.model, &cfg.consent_prompt, &payload)
-        .await;
-    audit.push(
-        "output_llm:consent",
-        classification
-            .as_ref()
-            .map_or("error_fail_closed", |c| verdict_str(c.verdict)),
-        None,
-        Some(started),
-    );
-    let verdict = classification
-        .map_err(|_| "output_check_error:consent".to_string())?
-        .verdict;
+    let hold = if quotes.verified {
+        let started = Instant::now();
+        let payload = format!(
+            "<<question>>\n{question}\n<</question>>\n<<answer>>\n{}\n<</answer>>",
+            candidate.answer
+        );
+        let classification = deps
+            .model
+            .classify(&cfg.solver.model, &cfg.consent_prompt, &payload)
+            .await;
+        audit.push(
+            "output_llm:consent",
+            classification
+                .as_ref()
+                .map_or("error_fail_closed", |c| verdict_str(c.verdict)),
+            None,
+            Some(started),
+        );
+        match classification.map(|c| c.verdict) {
+            Err(_) => Some(Hold::Unchecked("output_check_error:consent")),
+            Ok(ClassifierVerdict::Allow) => None,
+            Ok(_) => Some(Hold::Consent),
+        }
+    } else {
+        Some(Hold::Unchecked("quote_verify_failed"))
+    };
 
     let started = Instant::now();
     let res = redact(&candidate.answer, question, &cfg.redaction);
@@ -319,6 +339,6 @@ async fn check_candidate(
     audit.push_counts("output_redact", outcome, None, res.counts, Some(started));
     Ok(Checked {
         outgoing: res.text,
-        hold: (verdict != ClassifierVerdict::Allow).then(|| "output_check:consent".to_string()),
+        hold,
     })
 }
