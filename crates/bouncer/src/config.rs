@@ -97,6 +97,8 @@ pub struct ClientPermissions {
 pub enum Review {
     /// Every answer waits for the owner.
     Always,
+    /// Every answer waits for the owner unless a saved permission covers it.
+    AskUnlessCovered,
     /// Answers the consent check flags wait for the owner; the rest go out.
     #[default]
     Flagged,
@@ -106,6 +108,7 @@ impl Review {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Always => "always",
+            Self::AskUnlessCovered => "ask_unless_covered",
             Self::Flagged => "flagged",
         }
     }

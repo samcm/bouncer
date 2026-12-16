@@ -203,11 +203,14 @@ clients:
     api_key_sha256: "0000000000000000000000000000000000000000000000000000000000000001"
   - name: always
     api_key_sha256: "0000000000000000000000000000000000000000000000000000000000000002"
+  - name: covered
+    api_key_sha256: "2d3c822d9399e7ac0eac840fa8567eb0d7a376e8235d38c96529f1c40e647697"
   - name: unlisted
     api_key_sha256: "0000000000000000000000000000000000000000000000000000000000000004"
 permissions:
   flagged: {questions: 5/24h, review: flagged}
   always: {questions: 5/24h, review: always}
+  covered: {questions: 5/24h, review: ask_unless_covered}
 limits:
   answer_chars: 10
 "#,
@@ -232,8 +235,13 @@ limits:
     fn standing_grants_need_flagged_review_and_fields() {
         let p = policy();
         let fields = BTreeSet::from(["arrival_terminal".to_string()]);
-        assert!(p.allows_standing("flagged", "flights", &fields));
-        assert!(!p.allows_standing("flagged", "flights", &BTreeSet::new()));
+        for client in ["flagged", "covered"] {
+            assert!(p.allows_standing(client, "flights", &fields), "{client}");
+            assert!(
+                !p.allows_standing(client, "flights", &BTreeSet::new()),
+                "{client}"
+            );
+        }
         for client in ["always", "unlisted", "nobody"] {
             assert!(!p.allows_standing(client, "flights", &fields), "{client}");
         }
@@ -248,10 +256,13 @@ limits:
             release(&p, "flagged", "", approved_and_granted),
             Release::Withhold
         );
-        assert_eq!(
-            release(&p, "flagged", "eleven char", approved_and_granted),
-            Release::Withhold
-        );
+        for client in ["flagged", "always", "covered"] {
+            assert_eq!(
+                release(&p, client, "eleven char", approved_and_granted),
+                Release::Withhold,
+                "{client}"
+            );
+        }
         assert_eq!(
             release(&p, "unlisted", "ok", approved_and_granted),
             Release::Withhold
@@ -266,6 +277,24 @@ limits:
                 granted: true,
             }),
             Release::Withhold
+        );
+    }
+
+    #[test]
+    fn only_a_grant_or_the_owner_releases_under_ask_unless_covered() {
+        let p = policy();
+        for (facts, release_as) in [
+            ((false, false, false), Release::AskOwner),
+            ((true, false, false), Release::AskOwner),
+            ((false, false, true), Release::Send),
+            ((true, false, true), Release::Send),
+            ((true, true, false), Release::Send),
+        ] {
+            assert_eq!(release(&p, "covered", "ok", facts), release_as, "{facts:?}");
+        }
+        assert_eq!(
+            release(&p, "flagged", "ok", (false, false, false)),
+            Release::Send
         );
     }
 

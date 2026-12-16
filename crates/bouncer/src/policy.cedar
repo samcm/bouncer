@@ -14,18 +14,22 @@ unless {
 };
 
 permit (principal is Client, action == Action::"receive", resource is Answer)
-when { principal.review != "always" && !resource.flagged };
+when { principal.review == "flagged" && !resource.flagged };
 
 permit (principal is Client, action == Action::"receive", resource is Answer)
 when { context.approved };
 
 permit (principal is Client, action == Action::"receive", resource is Answer)
-when { context.granted && principal.review == "flagged" };
+when { context.granted && ["flagged", "ask_unless_covered"].contains(principal.review) };
 
 permit (principal is Client, action == Action::"requestConsent", resource is Answer)
 when {
-  principal.review == "always" || resource.flagged
+  ["always", "ask_unless_covered"].contains(principal.review) || resource.flagged
 };
 
 permit (principal is Client, action == Action::"holdStanding", resource is Source)
-when { principal.enabled && principal.review == "flagged" && context.fields > 0 };
+when {
+  principal.enabled &&
+  ["flagged", "ask_unless_covered"].contains(principal.review) &&
+  context.fields > 0
+};

@@ -409,6 +409,7 @@ pub fn reason_text(code: &str) -> String {
                 "This answer uses a protected source. No current permission covers this reply."
             }
             "review_always" => "You require approval for every answer to this client.",
+            "no_covering_grant" => "No saved permission covers this answer for this client.",
             "quota" => "The client has used its question quota.",
             _ => "Bouncer's policy asks you to review this.",
         }

@@ -1,6 +1,8 @@
 use crate::approvals::standing::{Edit, Standing, StandingPermissions};
 use crate::approvals::{self, Approver, DecideError, Decision, EditReply};
-use crate::config::{ClientConfig, ClientPermissions, Config, PipelineConfig, parse_sha256};
+use crate::config::{
+    ClientConfig, ClientPermissions, Config, PipelineConfig, Review, parse_sha256,
+};
 use crate::connectors::Connectors;
 use crate::model::ModelClient;
 use crate::permissions::{Grant, Permissions};
@@ -472,9 +474,19 @@ async fn gate_release(
         }
         Release::AskOwner => {
             outcome.status = RequestStatus::PendingApproval;
-            outcome
-                .reason
-                .get_or_insert_with(|| "review_always".to_string());
+            let always = state
+                .config
+                .permissions
+                .get(client)
+                .is_none_or(|p| p.review == Review::Always);
+            outcome.reason.get_or_insert_with(|| {
+                if always {
+                    "review_always"
+                } else {
+                    "no_covering_grant"
+                }
+                .to_string()
+            });
             outcome.approval = Some(ApprovalKind::Release);
             outcome.held_answer = Some(text);
             "ask_owner"

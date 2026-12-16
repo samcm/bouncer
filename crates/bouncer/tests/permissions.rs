@@ -79,6 +79,22 @@ async fn travel_api(flights: Flights) -> String {
             ),
         )
         .route(
+            "/api/stays/{id}",
+            get(|Path(id): Path<String>| async move {
+                match id.as_str() {
+                    "HB1" => Json(
+                        json!({"guest": {"self": true}, "hotel": "Harbour Inn", "checkin": "3 pm"}),
+                    )
+                    .into_response(),
+                    "HB2" => Json(
+                        json!({"guest": {"self": true}, "hotel": "Ridge Lodge", "checkin": "noon"}),
+                    )
+                    .into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
+        .route(
             "/api/huge/{id}",
             get(|| async {
                 Response::new(axum::body::Body::from(format!(
@@ -97,7 +113,7 @@ fn sources_yaml(base: &str, terminal_pointer: &str, owner_pointer: &str) -> Stri
   - type: http
     name: travel
     base_url: {base}/api
-    allowed_paths: [/flights/*, /trips/*/flights, /huge/*]
+    allowed_paths: [/flights/*, /trips/*/flights, /stays/*, /huge/*]
     max_response_bytes: 4096
 sources:
   flights:
@@ -114,6 +130,14 @@ sources:
     fields:
       - {{name: arrival_time, pointer: /arrival/time, label: Arrival time}}
       - {{name: arrival_terminal, pointer: {terminal_pointer}, label: Arrival terminal}}
+  stays:
+    connector: travel
+    record: /stays/{{record}}
+    record_label: stay
+    owner: {{pointer: /guest/self, equals: true}}
+    fields:
+      - {{name: hotel, pointer: /hotel, label: Hotel}}
+      - {{name: checkin, pointer: /checkin, label: Check-in}}
   huge:
     connector: travel
     record: /huge/{{record}}
@@ -175,13 +199,7 @@ impl World {
     }
 
     async fn grant(&self, rule: &ValidRule) -> Grant {
-        let approval = self.approval(&rule.rule().client);
-        let offer = self.perms.offer(&approval, 1, rule).unwrap();
-        self.decide(&approval, "approved", 1, &offer.id);
-        self.perms
-            .confirm(&approval, 1, &offer.id, |_| Ok(()))
-            .unwrap()
-            .expect("grant")
+        save_grant(&self.h, &self.perms, rule)
     }
 
     async fn verify(&self, record: &str, fields: &[&str]) -> Result<Disclosure, Unverifiable> {
@@ -275,6 +293,34 @@ async fn world() -> World {
         perms,
         base,
     }
+}
+
+fn save_grant(h: &Harness, perms: &Permissions, rule: &ValidRule) -> Grant {
+    let approval = new_approval(
+        &h.state.config,
+        None,
+        &rule.rule().client,
+        ApprovalKind::Release,
+        "consent",
+    );
+    h.state.store.insert_approval(&approval).unwrap();
+    let offer = perms.offer(&approval.id, 1, rule).unwrap();
+    let db = rusqlite::Connection::open(&h.state.config.database).unwrap();
+    db.execute(
+        "UPDATE approvals SET state = 'approved', revision = 1, selected_choice = ?2 WHERE id = ?1",
+        rusqlite::params![approval.id, offer.id],
+    )
+    .unwrap();
+    let grant = perms
+        .confirm(&approval.id, 1, &offer.id, |_| Ok(()))
+        .unwrap()
+        .expect("grant");
+    db.execute(
+        "UPDATE approvals SET applied = 1 WHERE id = ?1",
+        [&approval.id],
+    )
+    .unwrap();
+    grant
 }
 
 fn rule(fields: &[&str], scope: Scope, expiry: Expiry) -> Rule {
@@ -1152,4 +1198,235 @@ fn sources_must_be_verifiable_http_records() {
         "{base}{http}sources:\n  flights:\n    connector: travel\n    record: /flights/{{record}}\n    fields:\n      - {{name: a, pointer: /a, label: A}}\n"
     );
     assert!(Config::from_yaml(&no_owner).is_err());
+}
+
+struct Coverage {
+    case: &'static str,
+    review: &'static str,
+    limits: &'static str,
+    claim: (&'static str, &'static str, &'static [&'static str]),
+    grants: Vec<(&'static str, Rule)>,
+    revoke: bool,
+    end_flights: bool,
+    key: &'static str,
+    released: Option<&'static str>,
+    reason: &'static str,
+}
+
+#[tokio::test]
+async fn ask_unless_covered_skips_the_owner_only_for_a_covering_grant() {
+    let w = world().await;
+    let on = |source: &str, fields: &[&str], scope: Scope, expiry: Expiry| Rule {
+        source: source.to_string(),
+        ..rule(fields, scope, expiry)
+    };
+    let terminal_qf1 = || {
+        on(
+            "flights",
+            &["arrival_terminal"],
+            record("QF1"),
+            Expiry::ScopeEnds,
+        )
+    };
+    let hotels = || on("stays", &["hotel"], Scope::Source, Expiry::UntilRevoked);
+    let case = |case, claim, grants, released, reason| Coverage {
+        case,
+        review: "ask_unless_covered",
+        limits: "",
+        claim,
+        grants,
+        revoke: false,
+        end_flights: false,
+        key: KEY_A,
+        released,
+        reason,
+    };
+    let cases = [
+        case(
+            "covered flight",
+            ("flights", "QF1", &["arrival_terminal"]),
+            vec![("client_a", terminal_qf1())],
+            Some("Arrival terminal: Terminal 2"),
+            "",
+        ),
+        case(
+            "covered stay",
+            ("stays", "HB1", &["hotel"]),
+            vec![("client_a", hotels())],
+            Some("Hotel: Harbour Inn"),
+            "",
+        ),
+        case(
+            "no grant",
+            ("stays", "HB1", &["hotel"]),
+            vec![],
+            None,
+            "source_consent",
+        ),
+        case(
+            "grant on another source",
+            ("stays", "HB1", &["hotel"]),
+            vec![("client_a", terminal_qf1())],
+            None,
+            "source_consent",
+        ),
+        case(
+            "unexpected field",
+            ("flights", "QF1", &["arrival_terminal", "arrival_time"]),
+            vec![("client_a", terminal_qf1())],
+            None,
+            "source_consent",
+        ),
+        case(
+            "unexpected record",
+            ("stays", "HB2", &["hotel"]),
+            vec![(
+                "client_a",
+                on("stays", &["hotel"], record("HB1"), Expiry::UntilRevoked),
+            )],
+            None,
+            "source_consent",
+        ),
+        case(
+            "unexpected field on the same record",
+            ("stays", "HB1", &["checkin"]),
+            vec![("client_a", hotels())],
+            None,
+            "source_consent",
+        ),
+        Coverage {
+            key: KEY_B,
+            ..case(
+                "another recipient",
+                ("stays", "HB1", &["hotel"]),
+                vec![("client_a", hotels())],
+                None,
+                "source_consent",
+            )
+        },
+        Coverage {
+            revoke: true,
+            ..case(
+                "revoked",
+                ("stays", "HB1", &["hotel"]),
+                vec![("client_a", hotels())],
+                None,
+                "source_consent",
+            )
+        },
+        Coverage {
+            end_flights: true,
+            ..case(
+                "expired",
+                ("flights", "QF1", &["arrival_terminal"]),
+                vec![("client_a", terminal_qf1())],
+                None,
+                "source_consent",
+            )
+        },
+        Coverage {
+            review: "always",
+            ..case(
+                "explicit review",
+                ("stays", "HB1", &["hotel"]),
+                vec![("client_a", hotels())],
+                None,
+                "source_consent",
+            )
+        },
+        Coverage {
+            limits: "limits:\n  answer_chars: 10\n",
+            ..case(
+                "cut to the size limit",
+                ("stays", "HB1", &["hotel"]),
+                vec![("client_a", hotels())],
+                None,
+                "source_consent",
+            )
+        },
+    ];
+
+    for c in cases {
+        let case = c.case;
+        let (source, record_id, fields) = c.claim;
+        let mut model = StubModel::answering("unused");
+        model.tool_plan.push((
+            "answer_fields".into(),
+            json!({"source": source, "record": record_id, "fields": fields}).to_string(),
+        ));
+        let h = harness(
+            &format!(
+                "permissions:\n  client_a: {{questions: 20/1h, review: {}}}\n  client_b: {{questions: 20/1h}}\n{}{}{}",
+                c.review,
+                c.limits,
+                decision_key_yaml(),
+                sources_yaml(&w.base, "/arrival/terminal", "/passenger/self"),
+            ),
+            model,
+            &[],
+        );
+        let saving = Permissions::new(
+            &h.state.config,
+            h.state.store.clone(),
+            h.state.secrets.clone(),
+            Arc::new(Switch(AtomicBool::new(true))),
+        )
+        .unwrap();
+        for (client, rule) in c.grants {
+            let rule = Rule {
+                client: client.to_string(),
+                ..rule
+            };
+            let grant = save_grant(&h, &saving, &saving.validate(rule).unwrap());
+            if c.revoke {
+                h.state.permissions.revoke(&grant.id).unwrap().unwrap();
+            }
+        }
+        let ends = w.flights.lock().unwrap()["QF1"]["arrival"]["ends"].clone();
+        if c.end_flights {
+            w.set("QF1", "/arrival/ends", json!(now_unix() - 1));
+        }
+        let saved = saving.list(None).unwrap().len();
+
+        let (_, resp) = ask(&h.app, c.key, "Which one?").await;
+        w.set("QF1", "/arrival/ends", ends);
+        let pending = h.state.store.pending_approvals().unwrap();
+        match c.released {
+            Some(answer) => {
+                assert_eq!(resp.status, RequestStatus::Answered, "{case}: {resp:?}");
+                assert_eq!(resp.answer.as_deref(), Some(answer), "{case}");
+                assert!(pending.is_empty(), "{case}");
+                assert_eq!(
+                    audit_stages(&h, &resp.id)
+                        .get("policy_release")
+                        .map(String::as_str),
+                    Some("granted"),
+                    "{case}"
+                );
+            }
+            None => {
+                assert_eq!(
+                    resp.status,
+                    RequestStatus::PendingApproval,
+                    "{case}: {resp:?}"
+                );
+                assert_eq!(resp.answer, None, "{case}");
+                assert_eq!(resp.reason.as_deref(), Some(c.reason), "{case}");
+                assert_eq!(pending.len(), 1, "{case}");
+            }
+        }
+        if case == "no grant" || case == "explicit review" {
+            tick(&h.state).await.unwrap();
+            let approval = h.state.store.pending_approvals().unwrap().remove(0);
+            let choices = ticket(&h.state.config, &h.state.store, &approval)
+                .unwrap()
+                .choices;
+            let remembered = choices.len() > 2;
+            assert_eq!(remembered, case == "no grant", "{case}: {choices:?}");
+        }
+        assert!(
+            saving.list(None).unwrap().len() <= saved,
+            "{case}: a grant appeared"
+        );
+    }
 }

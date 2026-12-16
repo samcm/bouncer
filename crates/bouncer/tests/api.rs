@@ -1186,6 +1186,18 @@ async fn review_mode_decides_whether_the_owner_is_asked() {
             RequestStatus::PendingApproval,
             Some("output_check:consent"),
         ),
+        (
+            "ask_unless_covered",
+            ClassifierVerdict::Allow,
+            RequestStatus::PendingApproval,
+            Some("no_covering_grant"),
+        ),
+        (
+            "ask_unless_covered",
+            ClassifierVerdict::Match,
+            RequestStatus::PendingApproval,
+            Some("output_check:consent"),
+        ),
     ];
     for (review, verdict, status, reason) in cases {
         let h = harness(&permissions(review), model("Tuesday at 3pm", verdict), &[]);
